@@ -1409,3 +1409,21 @@ body {
     padding: 5px 10px;
   }
 }
+/* Sticky Navbar */
+html,
+body {
+  overflow-x: clip;
+}
+
+.navbar,
+.top-bar,
+.topbar,
+.page-header,
+body > header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  background-color: rgba(10, 11, 14, 0.88);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}

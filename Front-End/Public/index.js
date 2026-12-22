@@ -311,10 +311,20 @@ function initAuthPage() {
 
   renderLastUserQuickAvatar();
 
+  function getPostAuthHomeUrl() {
+    const urlRoom = new URLSearchParams(window.location.search).get("room");
+    const pendingRoom = urlRoom || sessionStorage.getItem("tfPendingRoomId");
+    if (pendingRoom) {
+      sessionStorage.removeItem("tfPendingRoomId");
+      return `home.html?room=${encodeURIComponent(pendingRoom)}`;
+    }
+    return "home.html";
+  }
+
   // One-time sign up / sign in: skip auth screen if already logged in
   onAuthStateChanged(auth, (user) => {
     if (user && !isAuthActionInProgress) {
-      window.location.replace("home.html");
+      window.location.replace(getPostAuthHomeUrl());
     }
   });
 
@@ -627,7 +637,7 @@ function initAuthPage() {
 
       setAuthLoaderSuccess("Signed in!", "Opening your TF Studio workspace...");
       setTimeout(() => {
-        window.location.href = "home.html";
+        window.location.href = getPostAuthHomeUrl();
       }, 900);
     } catch (error) {
       isAuthActionInProgress = false;
@@ -764,7 +774,7 @@ function initAuthPage() {
         "Account created and encrypted. Launching TF Studio..."
       );
       setTimeout(() => {
-        window.location.href = "home.html";
+        window.location.href = getPostAuthHomeUrl();
       }, 950);
     } catch (error) {
       isAuthActionInProgress = false;
@@ -1040,7 +1050,7 @@ function initAuthPage() {
         "Google profile synced. Opening TF Studio..."
       );
       setTimeout(() => {
-        window.location.href = "home.html";
+        window.location.href = getPostAuthHomeUrl();
       }, 900);
     } catch (error) {
       isAuthActionInProgress = false;

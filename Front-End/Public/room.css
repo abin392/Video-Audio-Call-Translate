@@ -1180,3 +1180,115 @@
     min-height: 150px;
   }
 }
+/* Empty Chat State */
+.room-chat-empty {
+  margin: auto 0;
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #7c8396;
+}
+
+/* PC & Tablet Slide-to-Open / Close Chat Sidebar */
+@media (min-width: 769px) {
+  .room-mobile-chat-btn {
+    display: inline-flex !important;
+  }
+
+  .room-mobile-backdrop {
+    display: none !important;
+  }
+
+  .room-main {
+    display: flex !important;
+    gap: 0 !important;
+    overflow: hidden;
+  }
+
+  .room-stage-col {
+    flex: 1 1 0%;
+    min-width: 0;
+    transition: all 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .room-sidebar {
+    position: relative !important;
+    inset: auto !important;
+    height: auto !important;
+    max-height: none !important;
+    flex: 0 0 0px;
+    width: 0 !important;
+    min-width: 0 !important;
+    margin-left: 0;
+    padding-left: 0 !important;
+    padding-right: 0 !important;
+    border-width: 0 !important;
+    opacity: 0;
+    transform: translateX(32px);
+    pointer-events: none;
+    overflow: hidden;
+    transition:
+      flex-basis 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+      width 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+      margin-left 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.22s ease;
+  }
+
+  .room-sidebar.is-mobile-open {
+    flex: 0 0 340px;
+    width: 340px !important;
+    margin-left: 16px;
+    border-width: 1px !important;
+    opacity: 1;
+    transform: translateX(0);
+    pointer-events: auto;
+  }
+
+  .room-sheet-header {
+    display: flex !important;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 10px 12px 2px;
+  }
+
+  .room-sheet-handle {
+    display: none !important;
+  }
+}
+/* Host-Only Chat Tag & Member Read-Only Notice */
+.room-chat-mode-tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background-color: rgba(21, 195, 138, 0.14);
+  border: 1px solid rgba(21, 195, 138, 0.35);
+  color: #15c38a;
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.room-chat-locked {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 10px 14px 14px;
+  padding: 12px 13px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.03);
+  border: 1px dashed #292e3d;
+  color: #8f97aa;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.room-chat-locked svg {
+  width: 16px;
+  height: 16px;
+  color: #15c38a;
+  flex-shrink: 0;
+  margin-top: 1px;
+}

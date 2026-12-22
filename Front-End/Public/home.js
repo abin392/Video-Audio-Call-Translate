@@ -1,5 +1,11 @@
 import { auth, db } from "./firebase-config.js";
 import {
+  createSecureRoom,
+  getSecureRoomInfo,
+  joinSecureRoom,
+  submitCallRating,
+} from "./webrtc-room.js";
+import {
   GoogleAuthProvider,
   linkWithPopup,
   onAuthStateChanged,
@@ -68,6 +74,20 @@ function initHomePage() {
   const pinFormGroup = document.getElementById("pinFormGroup");
   const pinHelperText = document.getElementById("pinHelperText");
   const requirePasscodeToggle = document.getElementById("requirePasscodeToggle");
+  const allowMemberChatToggle = document.getElementById("allowMemberChatToggle");
+  const chatToggleSubtext = document.getElementById("chatToggleSubtext");
+
+  function syncChatToggleText() {
+    if (!allowMemberChatToggle || !chatToggleSubtext) return;
+    chatToggleSubtext.textContent = allowMemberChatToggle.checked
+      ? "Host and joined members can both chat in the room"
+      : "Host-only chat. Joined members can only view host messages";
+  }
+
+  if (allowMemberChatToggle) {
+    allowMemberChatToggle.addEventListener("change", syncChatToggleText);
+    syncChatToggleText();
+  }
 
   const roomReadyBadge = document.getElementById("roomReadyBadge");
   const qualityMeta = document.getElementById("qualityMeta");
@@ -248,7 +268,7 @@ function initHomePage() {
   // Generate PIN button
   generatePinBtn.addEventListener("click", () => {
     generateRandomPin();
-    showToast(`New passcode generated: ${getPinValue()}`);
+    showToast(`New room password ready: ${getPinValue()}`);
   });
 
   // Passcode toggle
@@ -257,7 +277,7 @@ function initHomePage() {
   });
 
   // Create room & generate link submit
-  roomForm.addEventListener("submit", (event) => {
+  roomForm.addEventListener("submit", async (event) => {
     event.preventDefault();
 
     const roomName = roomNameInput.value.trim();
@@ -267,15 +287,46 @@ function initHomePage() {
       return;
     }
 
-    if (requirePasscodeToggle.checked && getPinValue().length < 4) {
+    const requirePin = requirePasscodeToggle.checked;
+    const enteredPin = getPinValue();
+
+    if (requirePin && enteredPin.length < 4) {
       const emptyPin = pinInputs.find((input) => !input.value.trim());
       if (emptyPin) emptyPin.focus();
-      showToast("Please enter all 4 digits for the room passcode.");
+      showToast("Please enter a 4-digit room password or click Generate PIN.");
       return;
     }
 
-    updateRoomLink(true);
-    syncPassPinDisplay();
+    const submitBtn = roomForm.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+
+    try {
+      const allowMemberChat = allowMemberChatToggle
+        ? allowMemberChatToggle.checked
+        : true;
+
+      const created = await createSecureRoom({
+        roomName,
+        callMode: selectedMode,
+        requirePasscode: requirePin,
+        allowMemberChat,
+        pin: enteredPin,
+        hostName: activeUserProfile.username,
+      });
+
+      window.__tfActiveCreatedRoom = created;
+      currentRoomUrl = created.roomUrl;
+      passRoomTitle.textContent = created.roomName;
+      generatedLinkText.textContent = created.roomUrl;
+      generatedLinkText.title = created.roomUrl;
+      syncPassPinDisplay();
+    } catch (err) {
+      console.error("Secure room creation error:", err);
+      showToast("Unable to create the room right now. Please try again.");
+      return;
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
 
     const isFirstReveal = mainGrid && !mainGrid.classList.contains("is-room-created");
     if (mainGrid) {
@@ -294,12 +345,12 @@ function initHomePage() {
     void roomReadyBadge.offsetWidth;
     roomReadyBadge.classList.add("is-pulsing");
 
-    showToast("Encrypted room link generated!");
+    showToast("Room link is ready to share!");
   });
 
   // Copy link
   copyLinkBtn.addEventListener("click", () => {
-    copyToClipboard(currentRoomUrl, "Room link copied to clipboard");
+    copyToClipboard(currentRoomUrl, "Room link copied.");
   });
 
   // Share link
@@ -322,7 +373,7 @@ function initHomePage() {
       }
     }
 
-    copyToClipboard(shareText, "Invite details copied to clipboard");
+    copyToClipboard(shareText, "Room invite copied.");
   });
 
   // Copy PIN
@@ -333,19 +384,38 @@ function initHomePage() {
       showToast("Complete the 4-digit PIN first.");
       return;
     }
-    copyToClipboard(pin, `PIN ${pin} copied to clipboard`);
+    copyToClipboard(pin, `Password ${pin} copied.`);
   });
 
   const lobbyWrapper = document.querySelector(".page-wrapper");
 
-  // Enter room now -> mount React Room view
+  // Enter room now -> connect WebRTC & mount React Room view
   enterRoomBtn.addEventListener("click", () => {
+    const created = window.__tfActiveCreatedRoom;
+    if (created && !window.TFWebRTC?.getSessionState().connected) {
+      joinSecureRoom({
+        roomId: created.roomId,
+        pin: created.pin,
+        profile: activeUserProfile,
+      }).catch((err) => {
+        console.error("Host WebRTC connect error:", err);
+        showToast("Could not connect to the room.");
+      });
+    }
+
     const roomPayload = {
-      roomName: passRoomTitle.textContent.trim() || "Product Design Sync · Q4 Launch",
+      roomId: created?.roomId || "",
+      roomName: passRoomTitle.textContent.trim() || "Untitled Room",
       mode: selectedMode,
       roomUrl: currentRoomUrl,
       pin: requirePasscodeToggle.checked ? getPinValue() : "",
       requirePasscode: requirePasscodeToggle.checked,
+      allowMemberChat: created
+        ? created.allowMemberChat
+        : allowMemberChatToggle
+          ? allowMemberChatToggle.checked
+          : true,
+      isHost: true,
     };
 
     if (lobbyWrapper) {
@@ -355,12 +425,165 @@ function initHomePage() {
     window.dispatchEvent(new CustomEvent("tf:enter-room", { detail: roomPayload }));
   });
 
-  // Restore home lobby when leaving the React Room
-  window.addEventListener("tf:leave-room", () => {
+  // Post-call 5-star rating popup controls
+  const callRatingModal = document.getElementById("callRatingModal");
+  const ratingModalBadge = document.getElementById("ratingModalBadge");
+  const ratingModalSubtitle = document.getElementById("ratingModalSubtitle");
+  const ratingStarBtns = Array.from(document.querySelectorAll(".rating-star-btn"));
+  const ratingLabelText = document.getElementById("ratingLabelText");
+  const ratingFeedbackInput = document.getElementById("ratingFeedbackInput");
+  const closeRatingModalBtn = document.getElementById("closeRatingModalBtn");
+  const skipRatingBtn = document.getElementById("skipRatingBtn");
+  const submitRatingBtn = document.getElementById("submitRatingBtn");
+  const ratingLabels = ["", "Poor", "Fair", "Good", "Very good", "Excellent"];
+  let selectedCallStars = 0;
+  let activeRatingRoom = { roomId: "", roomName: "" };
+
+  function renderStarStates(hoverValue = 0) {
+    ratingStarBtns.forEach((btn) => {
+      const value = Number(btn.dataset.star);
+      btn.classList.toggle("is-active", value <= selectedCallStars);
+      btn.classList.toggle("is-hovered", hoverValue > 0 && value <= hoverValue);
+    });
+    const activeScore = hoverValue || selectedCallStars;
+    if (ratingLabelText) {
+      ratingLabelText.textContent = activeScore
+        ? `${activeScore} / 5 — ${ratingLabels[activeScore]}`
+        : "Tap a star to rate";
+    }
+    if (submitRatingBtn) {
+      submitRatingBtn.disabled = selectedCallStars === 0;
+    }
+  }
+
+  function closeCallRatingModal() {
+    if (!callRatingModal) return;
+    callRatingModal.classList.remove("is-visible");
+    callRatingModal.setAttribute("aria-hidden", "true");
+    window.history.replaceState({}, "", window.location.pathname);
+  }
+
+  function openCallRatingModal(detail = {}) {
+    if (!callRatingModal) return;
+    activeRatingRoom = {
+      roomId: detail.roomId || "",
+      roomName: detail.roomName || "",
+    };
+    selectedCallStars = 0;
+    if (ratingFeedbackInput) ratingFeedbackInput.value = "";
+    if (submitRatingBtn) submitRatingBtn.textContent = "Submit rating";
+    renderStarStates(0);
+
+    if (ratingModalBadge) {
+      if (detail.endedByHost && !detail.wasHost) {
+        ratingModalBadge.textContent = "Host ended the call";
+      } else if (detail.endedByHost && detail.wasHost) {
+        ratingModalBadge.textContent = "Call ended for everyone";
+      } else {
+        ratingModalBadge.textContent = "Call ended";
+      }
+    }
+
+    if (ratingModalSubtitle) {
+      ratingModalSubtitle.textContent = detail.roomName
+        ? `How was your call in "${detail.roomName}"?`
+        : "How was your audio & video experience?";
+    }
+
+    callRatingModal.classList.add("is-visible");
+    callRatingModal.setAttribute("aria-hidden", "false");
+  }
+
+  ratingStarBtns.forEach((btn) => {
+    const starValue = Number(btn.dataset.star);
+    btn.addEventListener("mouseenter", () => renderStarStates(starValue));
+    btn.addEventListener("mouseleave", () => renderStarStates(0));
+    btn.addEventListener("click", () => {
+      selectedCallStars = starValue;
+      renderStarStates(0);
+    });
+  });
+
+  if (closeRatingModalBtn) {
+    closeRatingModalBtn.addEventListener("click", closeCallRatingModal);
+  }
+  if (skipRatingBtn) {
+    skipRatingBtn.addEventListener("click", closeCallRatingModal);
+  }
+  if (submitRatingBtn) {
+    submitRatingBtn.addEventListener("click", async () => {
+      if (selectedCallStars === 0) return;
+      const ratedScore = selectedCallStars;
+      const feedback = ratingFeedbackInput ? ratingFeedbackInput.value.trim() : "";
+
+      if (!activeRatingRoom.roomId) {
+        closeCallRatingModal();
+        showToast("Thank you for your feedback!");
+        return;
+      }
+
+      submitRatingBtn.disabled = true;
+      submitRatingBtn.textContent = "Saving...";
+
+      try {
+        await submitCallRating({
+          roomId: activeRatingRoom.roomId,
+          roomName: activeRatingRoom.roomName,
+          stars: ratedScore,
+          feedback,
+        });
+        closeCallRatingModal();
+        showToast("Thank you for rating your call!");
+      } catch (err) {
+        if (err?.message === "ALREADY_RATED") {
+          closeCallRatingModal();
+          showToast("Your rating for this call was already saved.");
+        } else {
+          console.error("Save call rating error:", err);
+          submitRatingBtn.disabled = false;
+          submitRatingBtn.textContent = "Submit rating";
+          showToast("Unable to save your rating right now. Please try again.");
+        }
+      }
+    });
+  }
+
+  // Restore clean home.html create page, strip join URL, and show 5-star rating popup
+  window.addEventListener("tf:leave-room", (event) => {
+    const detail = event.detail || {};
+    window.TFWebRTC?.leaveSecureRoom?.();
+
+    // Ensure browser URL stays clean on home.html (never leaves ?room=... in the bar)
+    window.history.replaceState({}, "", window.location.pathname);
+    sessionStorage.removeItem("tfPendingRoomId");
+    window.__tfInvitePrompted = false;
+    window.__tfActiveCreatedRoom = null;
+
+    if (joinRoomModal) {
+      joinRoomModal.classList.remove("is-visible");
+      joinRoomModal.setAttribute("aria-hidden", "true");
+    }
+
+    // Return to centered Create a new room view
+    if (mainGrid) {
+      mainGrid.classList.remove("is-room-created");
+    }
+    if (passCard) {
+      passCard.setAttribute("aria-hidden", "true");
+    }
     if (lobbyWrapper) {
       lobbyWrapper.style.display = "";
     }
-    showToast("You left the call.");
+
+    if (detail.endedByHost && !detail.wasHost) {
+      showToast("The host ended the call.");
+    } else if (detail.endedByHost && detail.wasHost) {
+      showToast("Call ended for everyone.");
+    } else {
+      showToast("You left the call.");
+    }
+
+    openCallRatingModal(detail);
   });
 
   // User Profile Dropdown & Firebase Auth Session
@@ -451,10 +674,10 @@ function initHomePage() {
         if (error?.code === "auth/credential-already-in-use") {
           showToast("That Google account is already linked to another user.");
         } else if (error?.code === "auth/popup-closed-by-user") {
-          showToast("Google photo sync cancelled.");
+          showToast("Profile photo update cancelled.");
         } else {
           console.error("Google photo sync error:", error);
-          showToast("Could not sync Google photo. Try again.");
+          showToast("Unable to update profile photo. Please try again.");
         }
       } finally {
         syncGooglePhotoBtn.disabled = false;
@@ -510,15 +733,23 @@ function initHomePage() {
         }, 500);
       } catch (error) {
         console.error("Logout error:", error);
-        showToast("Could not log out. Please try again.");
+        showToast("Unable to sign out right now. Please try again.");
       }
     });
   }
 
   onAuthStateChanged(auth, async (user) => {
+    const invitedRoomId = new URLSearchParams(window.location.search).get("room");
     if (!user) {
+      if (invitedRoomId) {
+        sessionStorage.setItem("tfPendingRoomId", invitedRoomId);
+      }
       localStorage.removeItem("tfUserProfile");
-      window.location.replace("index.html");
+      window.location.replace(
+        invitedRoomId
+          ? `index.html?room=${encodeURIComponent(invitedRoomId)}`
+          : "index.html"
+      );
       return;
     }
 
@@ -554,7 +785,146 @@ function initHomePage() {
     localStorage.setItem("tfUserProfile", JSON.stringify(profile));
     localStorage.setItem("tfLastUserProfile", JSON.stringify(profile));
     applyUserProfileUI(profile);
+
+    if (invitedRoomId && !window.__tfInvitePrompted) {
+      window.__tfInvitePrompted = true;
+      openSharedRoomInvite(invitedRoomId, profile);
+    }
   });
+
+  // Shared Room Link Join Flow (up to 16 WebRTC members)
+  const joinRoomModal = document.getElementById("joinRoomModal");
+  const closeJoinModalBtn = document.getElementById("closeJoinModalBtn");
+  const joinModalCapacity = document.getElementById("joinModalCapacity");
+  const joinModalRoomName = document.getElementById("joinModalRoomName");
+  const joinModalMeta = document.getElementById("joinModalMeta");
+  const joinRoomForm = document.getElementById("joinRoomForm");
+  const joinPinSection = document.getElementById("joinPinSection");
+  const joinPinInput = document.getElementById("joinPinInput");
+  const joinModalError = document.getElementById("joinModalError");
+  const confirmJoinRoomBtn = document.getElementById("confirmJoinRoomBtn");
+  let pendingInviteRoom = null;
+
+  function setJoinModalError(msg) {
+    if (!joinModalError) return;
+    joinModalError.textContent = msg || "";
+    joinModalError.classList.toggle("is-visible", Boolean(msg));
+  }
+
+  function closeJoinModal() {
+    if (!joinRoomModal) return;
+    joinRoomModal.classList.remove("is-visible");
+    joinRoomModal.setAttribute("aria-hidden", "true");
+    window.history.replaceState({}, "", window.location.pathname);
+  }
+
+  if (closeJoinModalBtn) {
+    closeJoinModalBtn.addEventListener("click", closeJoinModal);
+  }
+
+  async function openSharedRoomInvite(roomId, profile) {
+    if (!joinRoomModal) return;
+    setJoinModalError("");
+    joinRoomModal.classList.add("is-visible");
+    joinRoomModal.setAttribute("aria-hidden", "false");
+
+    try {
+      const info = await getSecureRoomInfo(roomId);
+      if (!info.exists) {
+        joinModalRoomName.textContent = "Room unavailable";
+        joinModalMeta.textContent = "This room link is invalid or the call has already ended.";
+        joinPinSection.classList.add("is-hidden");
+        confirmJoinRoomBtn.disabled = true;
+        return;
+      }
+
+      pendingInviteRoom = { roomId, ...info.room, profile };
+      joinModalRoomName.textContent = info.room.roomName;
+      joinModalCapacity.textContent = `${info.participantCount} / ${info.room.maxMembers || 16} members`;
+      const chatModeLabel =
+        info.room.allowMemberChat === false ? " · Host-only chat" : "";
+      joinModalMeta.textContent = `Host: ${info.room.hostName} · ${
+        info.room.callMode === "voice" ? "Voice only" : "Video & voice"
+      }${chatModeLabel}`;
+      joinPinSection.classList.toggle("is-hidden", !info.room.requirePasscode);
+
+      if (info.isFull) {
+        setJoinModalError("This room is full (maximum 16 people).");
+        confirmJoinRoomBtn.disabled = true;
+      } else {
+        confirmJoinRoomBtn.disabled = false;
+        if (info.room.requirePasscode && joinPinInput) joinPinInput.focus();
+      }
+    } catch (err) {
+      console.error("Load invite room error:", err);
+      setJoinModalError("Unable to open this room right now. Please try again.");
+    }
+  }
+
+  if (joinRoomForm) {
+    joinRoomForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!pendingInviteRoom) return;
+
+      const enteredPin = joinPinInput ? joinPinInput.value.trim() : "";
+      if (pendingInviteRoom.requirePasscode && enteredPin.length !== 4) {
+        setJoinModalError("Enter the 4-digit room password to join.");
+        if (joinPinInput) joinPinInput.focus();
+        return;
+      }
+
+      setJoinModalError("");
+      confirmJoinRoomBtn.disabled = true;
+      confirmJoinRoomBtn.textContent = "Joining room...";
+
+      try {
+        await joinSecureRoom({
+          roomId: pendingInviteRoom.roomId,
+          pin: enteredPin,
+          profile: pendingInviteRoom.profile,
+        });
+
+        joinRoomModal.classList.remove("is-visible");
+        joinRoomModal.setAttribute("aria-hidden", "true");
+       showToast(`Joined ${pendingInviteRoom.roomName}`);
+
+        if (lobbyWrapper) {
+          lobbyWrapper.style.display = "none";
+        }
+
+        const inviteUrlForRoom = window.location.href;
+        window.history.replaceState({}, "", window.location.pathname);
+        sessionStorage.removeItem("tfPendingRoomId");
+
+        window.dispatchEvent(
+          new CustomEvent("tf:enter-room", {
+            detail: {
+              roomId: pendingInviteRoom.roomId,
+              roomName: pendingInviteRoom.roomName,
+              mode: pendingInviteRoom.callMode || "video",
+              roomUrl: inviteUrlForRoom,
+              pin: enteredPin,
+              requirePasscode: Boolean(pendingInviteRoom.requirePasscode),
+              allowMemberChat: pendingInviteRoom.allowMemberChat !== false,
+              isHost: false,
+            },
+          })
+        );
+      } catch (err) {
+        if (err.message === "INVALID_PIN") {
+          setJoinModalError("Wrong 4-digit password. Please try again.");
+        } else if (err.message === "ROOM_FULL") {
+          setJoinModalError("This room is full (maximum 16 people).");
+        } else {
+          console.error("Join WebRTC room error:", err);
+          setJoinModalError("Unable to join the call. Please allow camera and microphone access.");
+        }
+      } finally {
+        confirmJoinRoomBtn.disabled = false;
+        confirmJoinRoomBtn.textContent = "Join room";
+      }
+    });
+  }
 
   // Initialize state
   syncPassPinDisplay();

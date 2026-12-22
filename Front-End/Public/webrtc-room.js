@@ -1,0 +1,805 @@
+import { auth, db } from "./firebase-config.js";
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+const MAX_ROOM_MEMBERS = 16;
+
+const RTC_CONFIG = {
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun2.l.google.com:19302" },
+  ],
+  iceCandidatePoolSize: 10,
+};
+
+function slugifyRoomName(roomName) {
+  const slug = String(roomName || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  return slug || "studio-room";
+}
+
+function generateSecureToken(byteLength = 6) {
+  const bytes = new Uint8Array(byteLength);
+  window.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function hashRoomPin(roomId, pin) {
+  const payload = `${roomId}:${String(pin || "").trim()}`;
+  const data = new TextEncoder().encode(payload);
+  const hashBuffer = await window.crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export function buildDeployedRoomUrl(roomId) {
+  const basePath = window.location.pathname.endsWith("home.html")
+    ? window.location.pathname
+    : `${window.location.pathname.replace(/\/[^/]*$/, "")}/home.html`;
+  return `${window.location.origin}${basePath}?room=${encodeURIComponent(roomId)}`;
+}
+
+export async function createSecureRoom({
+  roomName,
+  callMode = "video",
+  requirePasscode = true,
+  allowMemberChat = true,
+  pin = "",
+  hostName = "",
+}) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("AUTH_REQUIRED");
+
+  const cleanName = String(roomName || "").trim();
+  const slug = slugifyRoomName(cleanName);
+  const roomId = `${slug}-${generateSecureToken(4)}`;
+  const normalizedPin = String(pin || "").trim();
+
+  await setDoc(doc(db, "rooms", roomId), {
+    roomId,
+    roomName: cleanName,
+    slug,
+    callMode: callMode === "voice" ? "voice" : "video",
+    requirePasscode: Boolean(requirePasscode),
+    allowMemberChat: Boolean(allowMemberChat),
+    maxMembers: MAX_ROOM_MEMBERS,
+    hostUid: user.uid,
+    hostName: hostName || user.displayName || user.email || "TF Host",
+    active: true,
+    createdAt: serverTimestamp(),
+  });
+
+  if (requirePasscode) {
+    const pinHash = await hashRoomPin(roomId, normalizedPin);
+    await setDoc(doc(db, "rooms", roomId, "private", "lock"), {
+      pinHash,
+      hostUid: user.uid,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  return {
+    roomId,
+    roomUrl: buildDeployedRoomUrl(roomId),
+    roomName: cleanName,
+    callMode: callMode === "voice" ? "voice" : "video",
+    requirePasscode: Boolean(requirePasscode),
+    allowMemberChat: Boolean(allowMemberChat),
+    pin: normalizedPin,
+    maxMembers: MAX_ROOM_MEMBERS,
+  };
+}
+
+export async function getSecureRoomInfo(roomId) {
+  const roomSnap = await getDoc(doc(db, "rooms", roomId));
+  if (!roomSnap.exists() || roomSnap.data()?.active === false) {
+    return { exists: false, room: null, participantCount: 0, isFull: false };
+  }
+
+  const room = roomSnap.data();
+  const participantsSnap = await getDocs(collection(db, "rooms", roomId, "participants"));
+  const currentUid = auth.currentUser?.uid;
+  const activeCount = participantsSnap.docs.filter((d) => d.id !== currentUid).length;
+  const maxMembers = room.maxMembers || MAX_ROOM_MEMBERS;
+
+  return {
+    exists: true,
+    room,
+    participantCount: participantsSnap.size,
+    isFull: activeCount >= maxMembers,
+  };
+}
+
+// Active WebRTC Session State
+const session = {
+  roomId: null,
+  roomData: null,
+  myUid: null,
+  localStream: null,
+  audioEnabled: true,
+  videoEnabled: true,
+  chatMessages: [],
+  peers: new Map(), // remoteUid -> { pc, stream, info, pendingCandidates, offerSent, dataChannel }
+  unsubRoom: null,
+  unsubParticipants: null,
+  unsubSignals: null,
+  endingInProgress: false,
+  listeners: new Set(),
+};
+
+function notifyListeners() {
+  const state = getSessionState();
+  session.listeners.forEach((cb) => {
+    try {
+      cb(state);
+    } catch (err) {
+      console.error("TFWebRTC listener error:", err);
+    }
+  });
+  window.dispatchEvent(new CustomEvent("tf-webrtc-state", { detail: state }));
+}
+
+export function getSessionState() {
+  return {
+    connected: Boolean(session.roomId),
+    roomId: session.roomId,
+    roomData: session.roomData,
+    myUid: session.myUid,
+    localStream: session.localStream,
+    audioEnabled: session.audioEnabled,
+    videoEnabled: session.videoEnabled,
+    allowMemberChat: session.roomData?.allowMemberChat !== false,
+    chatMessages: session.chatMessages,
+    maxMembers: session.roomData?.maxMembers || MAX_ROOM_MEMBERS,
+    peers: Array.from(session.peers.entries()).map(([uid, entry]) => ({
+      uid,
+      name: entry.info?.name || "Guest",
+      photoURL: entry.info?.photoURL || "",
+      audioEnabled: entry.info?.audioEnabled !== false,
+      videoEnabled: entry.info?.videoEnabled !== false,
+      stream: entry.stream || null,
+      connectionState: entry.pc?.connectionState || "connecting",
+    })),
+  };
+}
+
+export function subscribeWebRTC(callback) {
+  session.listeners.add(callback);
+  callback(getSessionState());
+  return () => session.listeners.delete(callback);
+}
+
+async function sendSignal(roomId, toUid, type, payloadObj) {
+  if (!session.myUid) return;
+  await addDoc(collection(db, "rooms", roomId, "signals"), {
+    from: session.myUid,
+    to: toUid,
+    type,
+    payload: JSON.stringify(payloadObj),
+    createdAt: serverTimestamp(),
+  });
+}
+
+function closePeer(remoteUid) {
+  const entry = session.peers.get(remoteUid);
+  if (!entry) return;
+  try {
+    entry.pc.onicecandidate = null;
+    entry.pc.ontrack = null;
+    entry.pc.onconnectionstatechange = null;
+    entry.pc.close();
+  } catch {
+    // Ignore close errors
+  }
+  session.peers.delete(remoteUid);
+  notifyListeners();
+}
+
+function setupPeerDataChannel(remoteUid, entry, channel) {
+  entry.dataChannel = channel;
+
+  channel.onopen = () => {
+    const isLocalHost = Boolean(
+      session.myUid && session.roomData?.hostUid === session.myUid
+    );
+    if (isLocalHost && session.chatMessages.length > 0) {
+      try {
+        channel.send(
+          JSON.stringify({ type: "chat-history", messages: session.chatMessages })
+        );
+      } catch {
+        // Ignore transient channel errors
+      }
+    }
+  };
+
+  channel.onmessage = (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      const allowMemberChat = session.roomData?.allowMemberChat !== false;
+      const senderIsHost = remoteUid === session.roomData?.hostUid;
+
+      if (data.type === "room-ended" && senderIsHost) {
+        handleHostEndedRoom();
+        return;
+      }
+
+      if (data.type === "chat" && data.message) {
+        if (!allowMemberChat && !senderIsHost) return;
+        const alreadyExists = session.chatMessages.some(
+          (m) => m.id === data.message.id
+        );
+        if (!alreadyExists) {
+          session.chatMessages = [...session.chatMessages, data.message];
+          notifyListeners();
+        }
+      } else if (
+        data.type === "chat-history" &&
+        senderIsHost &&
+        Array.isArray(data.messages)
+      ) {
+        const seen = new Set(session.chatMessages.map((m) => m.id));
+        const incoming = data.messages.filter((m) => m && !seen.has(m.id));
+        if (incoming.length > 0) {
+          session.chatMessages = [...session.chatMessages, ...incoming];
+          notifyListeners();
+        }
+      }
+    } catch {
+      // Ignore malformed payloads
+    }
+  };
+}
+
+function getOrCreatePeer(remoteUid, remoteInfo) {
+  const existing = session.peers.get(remoteUid);
+  if (existing) {
+    if (remoteInfo) existing.info = { ...existing.info, ...remoteInfo };
+    return existing;
+  }
+
+  const pc = new RTCPeerConnection(RTC_CONFIG);
+  const remoteStream = new MediaStream();
+  const entry = {
+    pc,
+    stream: remoteStream,
+    info: remoteInfo || { name: "Guest" },
+    pendingCandidates: [],
+    offerSent: false,
+    dataChannel: null,
+  };
+
+  pc.ondatachannel = (event) => {
+    if (event.channel) {
+      setupPeerDataChannel(remoteUid, entry, event.channel);
+    }
+  };
+
+  if (session.localStream) {
+    session.localStream.getTracks().forEach((track) => {
+      pc.addTrack(track, session.localStream);
+    });
+  }
+
+  pc.ontrack = (event) => {
+    const incomingStream = event.streams && event.streams[0];
+    if (incomingStream) {
+      entry.stream = incomingStream;
+    } else if (event.track) {
+      remoteStream.addTrack(event.track);
+      entry.stream = remoteStream;
+    }
+    notifyListeners();
+  };
+
+  pc.onicecandidate = (event) => {
+    if (event.candidate && session.roomId) {
+      sendSignal(session.roomId, remoteUid, "candidate", event.candidate.toJSON()).catch(
+        (err) => console.error("ICE signal error:", err)
+      );
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === "failed") {
+      pc.restartIce?.();
+    }
+    notifyListeners();
+  };
+
+  session.peers.set(remoteUid, entry);
+  return entry;
+}
+
+async function initiateOfferToPeer(remoteUid, entry) {
+  if (entry.offerSent || !session.roomId) return;
+  entry.offerSent = true;
+  try {
+    if (!entry.dataChannel) {
+      const dc = entry.pc.createDataChannel("tf-chat", { ordered: true });
+      setupPeerDataChannel(remoteUid, entry, dc);
+    }
+    const offer = await entry.pc.createOffer({
+      offerToReceiveAudio: true,
+      offerToReceiveVideo: session.roomData?.callMode !== "voice",
+    });
+    await entry.pc.setLocalDescription(offer);
+    await sendSignal(session.roomId, remoteUid, "offer", offer);
+  } catch (err) {
+    entry.offerSent = false;
+    console.error("Create offer error:", err);
+  }
+}
+
+async function handleIncomingSignal(signalDoc) {
+  const data = signalDoc.data();
+  const fromUid = data.from;
+  if (!fromUid || fromUid === session.myUid) return;
+
+  const entry = getOrCreatePeer(fromUid, null);
+  const payload = JSON.parse(data.payload);
+
+  try {
+    if (data.type === "offer") {
+      if (entry.pc.signalingState !== "stable") {
+        await entry.pc.setLocalDescription({ type: "rollback" });
+      }
+      await entry.pc.setRemoteDescription(new RTCSessionDescription(payload));
+      while (entry.pendingCandidates.length > 0) {
+        const cand = entry.pendingCandidates.shift();
+        await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
+      }
+      const answer = await entry.pc.createAnswer();
+      await entry.pc.setLocalDescription(answer);
+      await sendSignal(session.roomId, fromUid, "answer", answer);
+    } else if (data.type === "answer") {
+      if (entry.pc.signalingState === "have-local-offer") {
+        await entry.pc.setRemoteDescription(new RTCSessionDescription(payload));
+        while (entry.pendingCandidates.length > 0) {
+          const cand = entry.pendingCandidates.shift();
+          await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
+        }
+      }
+    } else if (data.type === "candidate") {
+      if (entry.pc.remoteDescription && entry.pc.remoteDescription.type) {
+        await entry.pc.addIceCandidate(new RTCIceCandidate(payload));
+      } else {
+        entry.pendingCandidates.push(payload);
+      }
+    }
+  } catch (err) {
+    console.error(`WebRTC signal (${data.type}) error:`, err);
+  } finally {
+    deleteDoc(signalDoc.ref).catch(() => {});
+  }
+}
+
+async function acquireLocalMedia(callMode) {
+  const wantsVideo = callMode !== "voice";
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true },
+      video: wantsVideo ? { width: { ideal: 1280 }, height: { ideal: 720 } } : false,
+    });
+  } catch {
+    if (wantsVideo) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch {
+        return new MediaStream();
+      }
+    }
+    return new MediaStream();
+  }
+}
+
+export async function joinSecureRoom({ roomId, pin = "", profile = {} }) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("AUTH_REQUIRED");
+
+  await leaveSecureRoom();
+
+  const info = await getSecureRoomInfo(roomId);
+  if (!info.exists || info.room?.active === false) {
+    throw new Error("ROOM_NOT_FOUND");
+  }
+  if (info.isFull) {
+    throw new Error("ROOM_FULL");
+  }
+
+  const requirePasscode = Boolean(info.room.requirePasscode);
+  const pinProof = requirePasscode ? await hashRoomPin(roomId, pin) : "";
+
+  const localStream = await acquireLocalMedia(info.room.callMode);
+  const hasVideoTrack = localStream.getVideoTracks().length > 0;
+  const hasAudioTrack = localStream.getAudioTracks().length > 0;
+
+  try {
+    await setDoc(doc(db, "rooms", roomId, "participants", user.uid), {
+      uid: user.uid,
+      name: profile.username || user.displayName || user.email || "TF Member",
+      email: profile.email || user.email || "",
+      photoURL: profile.photoURL || user.photoURL || "",
+      pinProof,
+      audioEnabled: hasAudioTrack,
+      videoEnabled: hasVideoTrack,
+      joinedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    localStream.getTracks().forEach((t) => t.stop());
+    if (err?.code === "permission-denied") {
+      throw new Error("INVALID_PIN");
+    }
+    throw err;
+  }
+
+  session.roomId = roomId;
+  session.roomData = info.room;
+  session.myUid = user.uid;
+  session.localStream = localStream;
+  session.audioEnabled = hasAudioTrack;
+  session.videoEnabled = hasVideoTrack;
+
+  // Listen for host ending the room so all joined members close automatically
+  session.unsubRoom = onSnapshot(doc(db, "rooms", roomId), (roomSnap) => {
+    if (!session.roomId || session.endingInProgress) return;
+    if (!roomSnap.exists() || roomSnap.data()?.active === false) {
+      handleHostEndedRoom();
+    }
+  });
+
+  // Listen for participants joining/leaving (up to 16 members)
+  const participantsRef = collection(db, "rooms", roomId, "participants");
+  session.unsubParticipants = onSnapshot(participantsRef, (snapshot) => {
+    const activeIds = new Set();
+
+    snapshot.docs.forEach((docSnap) => {
+      const uid = docSnap.id;
+      if (uid === session.myUid) return;
+      activeIds.add(uid);
+
+      const peerInfo = docSnap.data();
+      const entry = getOrCreatePeer(uid, peerInfo);
+
+      // Deterministic initiator rule prevents simultaneous offer collisions
+      if (session.myUid.localeCompare(uid) > 0 && !entry.offerSent) {
+        initiateOfferToPeer(uid, entry);
+      }
+    });
+
+    for (const remoteUid of Array.from(session.peers.keys())) {
+      if (!activeIds.has(remoteUid)) {
+        closePeer(remoteUid);
+      }
+    }
+
+    notifyListeners();
+  });
+
+  // Listen for WebRTC offers, answers, and ICE candidates addressed to this user
+  const signalsQuery = query(
+    collection(db, "rooms", roomId, "signals"),
+    where("to", "==", user.uid)
+  );
+  session.unsubSignals = onSnapshot(signalsQuery, (snapshot) => {
+    snapshot.docChanges().forEach((change) => {
+      if (change.type === "added") {
+        handleIncomingSignal(change.doc);
+      }
+    });
+  });
+
+  notifyListeners();
+  return getSessionState();
+}
+
+export async function toggleLocalAudio(forceState) {
+  if (!session.localStream) return false;
+  const tracks = session.localStream.getAudioTracks();
+  const next = typeof forceState === "boolean" ? forceState : !session.audioEnabled;
+  tracks.forEach((track) => {
+    track.enabled = next;
+  });
+  session.audioEnabled = next;
+  if (session.roomId && session.myUid) {
+    updateDoc(doc(db, "rooms", session.roomId, "participants", session.myUid), {
+      audioEnabled: next,
+    }).catch(() => {});
+  }
+  notifyListeners();
+  return next;
+}
+
+export async function toggleLocalVideo(forceState) {
+  if (!session.localStream) return false;
+  const tracks = session.localStream.getVideoTracks();
+  const next = typeof forceState === "boolean" ? forceState : !session.videoEnabled;
+  tracks.forEach((track) => {
+    track.enabled = next;
+  });
+  session.videoEnabled = next;
+  if (session.roomId && session.myUid) {
+    updateDoc(doc(db, "rooms", session.roomId, "participants", session.myUid), {
+      videoEnabled: next,
+    }).catch(() => {});
+  }
+  notifyListeners();
+  return next;
+}
+
+export async function leaveSecureRoom() {
+  const prevRoomId = session.roomId;
+  const prevUid = session.myUid;
+
+  if (session.unsubRoom) {
+    session.unsubRoom();
+    session.unsubRoom = null;
+  }
+  if (session.unsubParticipants) {
+    session.unsubParticipants();
+    session.unsubParticipants = null;
+  }
+  if (session.unsubSignals) {
+    session.unsubSignals();
+    session.unsubSignals = null;
+  }
+
+  for (const remoteUid of Array.from(session.peers.keys())) {
+    closePeer(remoteUid);
+  }
+
+  if (session.localStream) {
+    session.localStream.getTracks().forEach((track) => track.stop());
+    session.localStream = null;
+  }
+
+  session.roomId = null;
+  session.roomData = null;
+  session.myUid = null;
+  session.chatMessages = [];
+
+  if (prevRoomId && prevUid) {
+    await deleteDoc(doc(db, "rooms", prevRoomId, "participants", prevUid)).catch(() => {});
+  }
+
+  notifyListeners();
+}
+
+window.addEventListener("pagehide", () => {
+  if (session.roomId && session.myUid) {
+    deleteDoc(doc(db, "rooms", session.roomId, "participants", session.myUid)).catch(() => {});
+  }
+});
+
+export function sendRoomChatMessage(text) {
+  const cleaned = String(text || "").trim();
+  if (!cleaned) return { ok: false, reason: "EMPTY" };
+
+  const isHost = Boolean(
+    session.myUid && session.roomData?.hostUid === session.myUid
+  );
+  const allowMemberChat = session.roomData?.allowMemberChat !== false;
+
+  if (!allowMemberChat && !isHost) {
+    return { ok: false, reason: "HOST_ONLY" };
+  }
+
+  let cachedProfile = null;
+  try {
+    cachedProfile = JSON.parse(localStorage.getItem("tfUserProfile") || "null");
+  } catch {
+    cachedProfile = null;
+  }
+
+  const now = new Date();
+  const time = `${String(now.getHours()).padStart(2, "0")}:${String(
+    now.getMinutes()
+  ).padStart(2, "0")}`;
+
+  const message = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    author:
+      cachedProfile?.username ||
+      auth.currentUser?.displayName ||
+      auth.currentUser?.email ||
+      "Member",
+    isHost,
+    time,
+    text: cleaned,
+  };
+
+  session.chatMessages = [...session.chatMessages, message];
+
+  const payload = JSON.stringify({ type: "chat", message });
+  session.peers.forEach((entry) => {
+    if (entry.dataChannel && entry.dataChannel.readyState === "open") {
+      try {
+        entry.dataChannel.send(payload);
+      } catch {
+        // Ignore closed channel errors
+      }
+    }
+  });
+
+  notifyListeners();
+  return { ok: true, message };
+}
+
+async function handleHostEndedRoom() {
+  if (!session.roomId || session.endingInProgress) return;
+  session.endingInProgress = true;
+  const endedRoomId = session.roomId;
+  const endedRoomName = session.roomData?.roomName || "Call";
+  try {
+    await leaveSecureRoom();
+  } finally {
+    session.endingInProgress = false;
+  }
+  window.dispatchEvent(
+    new CustomEvent("tf:room-ended-by-host", {
+      detail: { roomId: endedRoomId, roomName: endedRoomName },
+    })
+  );
+}
+
+export async function submitCallRating({
+  roomId,
+  roomName = "",
+  stars,
+  feedback = "",
+}) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("AUTH_REQUIRED");
+
+  const numericStars = Math.round(Number(stars));
+  if (!Number.isInteger(numericStars) || numericStars < 1 || numericStars > 5) {
+    throw new Error("INVALID_STARS");
+  }
+
+  const cleanRoomId = String(roomId || "").trim();
+  if (!cleanRoomId) throw new Error("ROOM_ID_REQUIRED");
+
+  const cleanFeedback = String(feedback || "").trim().slice(0, 240);
+  const userRatingRef = doc(db, "rooms", cleanRoomId, "ratings", user.uid);
+  const roomSummaryRef = doc(db, "rooms", cleanRoomId, "ratingSummary", "stats");
+  const overallSummaryRef = doc(db, "callRatingSummary", "overall");
+
+  return runTransaction(db, async (transaction) => {
+    const [userRatingSnap, roomSummarySnap, overallSummarySnap] = await Promise.all([
+      transaction.get(userRatingRef),
+      transaction.get(roomSummaryRef),
+      transaction.get(overallSummaryRef),
+    ]);
+
+    if (userRatingSnap.exists()) {
+      throw new Error("ALREADY_RATED");
+    }
+
+    const prevRoomCount = roomSummarySnap.exists()
+      ? Number(roomSummarySnap.data().totalRatings || 0)
+      : 0;
+    const prevRoomStars = roomSummarySnap.exists()
+      ? Number(roomSummarySnap.data().totalStars || 0)
+      : 0;
+    const nextRoomCount = prevRoomCount + 1;
+    const nextRoomStars = prevRoomStars + numericStars;
+    const nextRoomAverage = Number((nextRoomStars / nextRoomCount).toFixed(2));
+
+    const prevOverallCount = overallSummarySnap.exists()
+      ? Number(overallSummarySnap.data().totalRatings || 0)
+      : 0;
+    const prevOverallStars = overallSummarySnap.exists()
+      ? Number(overallSummarySnap.data().totalStars || 0)
+      : 0;
+    const nextOverallCount = prevOverallCount + 1;
+    const nextOverallStars = prevOverallStars + numericStars;
+    const nextOverallAverage = Number((nextOverallStars / nextOverallCount).toFixed(2));
+
+    transaction.set(userRatingRef, {
+      uid: user.uid,
+      roomId: cleanRoomId,
+      roomName: String(roomName || "").trim(),
+      stars: numericStars,
+      feedback: cleanFeedback,
+      createdAt: serverTimestamp(),
+    });
+
+    transaction.set(roomSummaryRef, {
+      totalRatings: nextRoomCount,
+      totalStars: nextRoomStars,
+      averageRating: nextRoomAverage,
+      updatedAt: serverTimestamp(),
+    });
+
+    transaction.set(overallSummaryRef, {
+      totalRatings: nextOverallCount,
+      totalStars: nextOverallStars,
+      averageRating: nextOverallAverage,
+      lastRoomId: cleanRoomId,
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      roomAverageRating: nextRoomAverage,
+      roomTotalRatings: nextRoomCount,
+      overallAverageRating: nextOverallAverage,
+      overallTotalRatings: nextOverallCount,
+    };
+  });
+}
+
+export async function endRoomForAll() {
+  const roomId = session.roomId;
+  const myUid = session.myUid;
+  const isHost = Boolean(myUid && session.roomData?.hostUid === myUid);
+  const endedRoomName = session.roomData?.roomName || "Call";
+
+  if (!roomId) {
+    return { endedForAll: false, roomName: endedRoomName };
+  }
+
+  if (!isHost) {
+    await leaveSecureRoom();
+    return { endedForAll: false, roomName: endedRoomName };
+  }
+
+  session.endingInProgress = true;
+  try {
+    const endPayload = JSON.stringify({ type: "room-ended" });
+    session.peers.forEach((entry) => {
+      if (entry.dataChannel && entry.dataChannel.readyState === "open") {
+        try {
+          entry.dataChannel.send(endPayload);
+        } catch {
+          // Ignore closed channel errors
+        }
+      }
+    });
+
+    await updateDoc(doc(db, "rooms", roomId), {
+      active: false,
+      endedAt: serverTimestamp(),
+    }).catch((err) => console.error("Mark room ended error:", err));
+
+    await leaveSecureRoom();
+    return { endedForAll: true, roomName: endedRoomName };
+  } finally {
+    session.endingInProgress = false;
+  }
+}
+
+// Expose globally so both home.js and Babel/React room.js can use it seamlessly
+window.TFWebRTC = {
+  MAX_ROOM_MEMBERS,
+  buildDeployedRoomUrl,
+  createSecureRoom,
+  getSecureRoomInfo,
+  joinSecureRoom,
+  leaveSecureRoom,
+  endRoomForAll,
+  submitCallRating,
+  toggleLocalAudio,
+  toggleLocalVideo,
+  sendRoomChatMessage,
+  getSessionState,
+  subscribe: subscribeWebRTC,
+};

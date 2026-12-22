@@ -120,7 +120,7 @@
                 type="text"
                 id="roomNameInput"
                 class="text-input"
-                value="Product Design Sync · Q4"
+                value="" placeholder="Enter room name"
                 placeholder="Enter a room name"
                 maxlength="60"
                 autocomplete="off"
@@ -183,10 +183,10 @@
             </div>
 
             <div class="pin-grid" role="group" aria-label="4-digit room password">
-              <input type="text" inputmode="numeric" maxlength="1" class="pin-input" value="8" aria-label="Passcode digit 1">
-              <input type="text" inputmode="numeric" maxlength="1" class="pin-input" value="4" aria-label="Passcode digit 2">
-              <input type="text" inputmode="numeric" maxlength="1" class="pin-input" value="9" aria-label="Passcode digit 3">
-              <input type="text" inputmode="numeric" maxlength="1" class="pin-input" value="2" aria-label="Passcode digit 4">
+              <input type="text" inputmode="numeric" maxlength="1" class="pin-input" value="" aria-label="Passcode digit 1">
+              <input type="text" inputmode="numeric" maxlength="1" class="pin-input" value="" aria-label="Passcode digit 2">
+              <input type="text" inputmode="numeric" maxlength="1" class="pin-input" value="" aria-label="Passcode digit 3">
+              <input type="text" inputmode="numeric" maxlength="1" class="pin-input" value="" aria-label="Passcode digit 4">
             </div>
 
             <p class="helper-text" id="pinHelperText">
@@ -210,6 +210,28 @@
             <label class="switch" aria-label="Require passcode on join">
               <input type="checkbox" id="requirePasscodeToggle" checked>
               <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <!-- Room Chat On/Off Toggle -->
+          <div class="chat-access-row">
+            <div class="chat-access-left">
+              <span class="chat-access-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+              </span>
+              <div class="chat-access-copy">
+                <div class="chat-access-title">Allow member chat</div>
+                <div id="chatToggleSubtext" class="chat-access-sub">
+                  Host and joined members can both chat in the room
+                </div>
+              </div>
+            </div>
+
+            <label class="chat-access-switch" aria-label="Toggle member chat access">
+              <input type="checkbox" id="allowMemberChatToggle" checked>
+              <span class="chat-access-slider"></span>
             </label>
           </div>
 
@@ -319,6 +341,113 @@
   <div id="roomRoot"></div>
 
   <!-- Toast Notification -->
+  <!-- Secure Room Link Join Modal (Shown only when opening a shared ?room=... URL) -->
+  <div
+    id="joinRoomModal"
+    class="join-modal-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-hidden="true"
+    aria-labelledby="joinModalRoomName"
+  >
+    <div class="join-modal-card">
+      <div class="join-modal-top">
+        <span class="join-modal-pill">
+          <span class="status-dot"></span>
+          <span id="joinModalCapacity">0 / 16 members</span>
+        </span>
+        <button type="button" id="closeJoinModalBtn" class="join-modal-close" aria-label="Cancel join">&times;</button>
+      </div>
+
+      <p class="join-modal-eyebrow">Room invite</p>
+      <h3 id="joinModalRoomName" class="join-modal-title">Loading room...</h3>
+      <p id="joinModalMeta" class="join-modal-subtitle">Enter the details below to join the call.</p>
+
+      <form id="joinRoomForm" class="join-modal-form" novalidate>
+        <div id="joinPinSection" class="join-pin-section">
+          <label for="joinPinInput" class="join-pin-label">4-digit room password</label>
+          <input
+            type="password"
+            id="joinPinInput"
+            class="join-pin-input"
+            inputmode="numeric"
+            maxlength="4"
+            placeholder="••••"
+            autocomplete="one-time-code"
+          >
+        </div>
+
+        <p id="joinModalError" class="join-modal-error" role="status" aria-live="polite"></p>
+
+        <button type="submit" id="confirmJoinRoomBtn" class="btn-primary join-submit-btn">
+          Join room
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Post-Call 5-Star Rating Popup -->
+  <div
+    id="callRatingModal"
+    class="rating-modal-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-hidden="true"
+    aria-labelledby="ratingModalTitle"
+  >
+    <div class="rating-modal-card">
+      <div class="rating-modal-top">
+        <span class="rating-modal-pill">
+          <span class="status-dot"></span>
+          <span id="ratingModalBadge">Call ended</span>
+        </span>
+        <button type="button" id="closeRatingModalBtn" class="rating-modal-close" aria-label="Close rating">&times;</button>
+      </div>
+
+      <h3 id="ratingModalTitle" class="rating-modal-title">Rate your call</h3>
+      <p id="ratingModalSubtitle" class="rating-modal-subtitle">
+        How was your audio &amp; video experience?
+      </p>
+
+      <div class="rating-stars-row" id="ratingStarsRow" role="radiogroup" aria-label="Call rating from 1 to 5 stars">
+        <button type="button" class="rating-star-btn" data-star="1" aria-label="1 star">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5 14.9 8.4l6.5.9-4.7 4.6 1.1 6.5L12 17.3 6.2 20.4l1.1-6.5L2.6 9.3l6.5-.9L12 2.5Z"/></svg>
+        </button>
+        <button type="button" class="rating-star-btn" data-star="2" aria-label="2 stars">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5 14.9 8.4l6.5.9-4.7 4.6 1.1 6.5L12 17.3 6.2 20.4l1.1-6.5L2.6 9.3l6.5-.9L12 2.5Z"/></svg>
+        </button>
+        <button type="button" class="rating-star-btn" data-star="3" aria-label="3 stars">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5 14.9 8.4l6.5.9-4.7 4.6 1.1 6.5L12 17.3 6.2 20.4l1.1-6.5L2.6 9.3l6.5-.9L12 2.5Z"/></svg>
+        </button>
+        <button type="button" class="rating-star-btn" data-star="4" aria-label="4 stars">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5 14.9 8.4l6.5.9-4.7 4.6 1.1 6.5L12 17.3 6.2 20.4l1.1-6.5L2.6 9.3l6.5-.9L12 2.5Z"/></svg>
+        </button>
+        <button type="button" class="rating-star-btn" data-star="5" aria-label="5 stars">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5 14.9 8.4l6.5.9-4.7 4.6 1.1 6.5L12 17.3 6.2 20.4l1.1-6.5L2.6 9.3l6.5-.9L12 2.5Z"/></svg>
+        </button>
+      </div>
+
+      <p id="ratingLabelText" class="rating-label-text">Tap a star to rate</p>
+
+      <textarea
+        id="ratingFeedbackInput"
+        class="rating-feedback-input"
+        rows="2"
+        maxlength="240"
+        placeholder="Optional feedback about call quality..."
+      ></textarea>
+
+      <div class="rating-modal-actions">
+        <button type="button" id="skipRatingBtn" class="btn-secondary rating-skip-btn">
+          Skip
+        </button>
+        <button type="button" id="submitRatingBtn" class="btn-primary rating-submit-btn" disabled>
+          Submit rating
+        </button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script type="text/babel" src="room.js"></script>

@@ -18,6 +18,11 @@ const TRANSLATIONS = {
     sharingScreen: "You are sharing your screen",
     host: "Host",
     you: "You",
+    noMessages: "No messages yet. Start the conversation.",
+    noHostMessages: "No messages from the host yet.",
+    hostOnlyBadge: "Host only",
+    hostOnlyChatNotice:
+      "Only the host can send messages in this room. You can view host messages here.",
   },
   ta: {
     encrypted: "HD மறைகுறியாக்கம்",
@@ -36,32 +41,15 @@ const TRANSLATIONS = {
     sharingScreen: "திரையைப் பகிர்கிறீர்கள்",
     host: "நிகழ்ச்சியாளர்",
     you: "நீங்கள்",
+    noMessages: "இன்னும் செய்திகள் இல்லை. உரையாடலைத் தொடங்கவும்.",
+    noHostMessages: "இன்னும் நிகழ்ச்சியாளரின் செய்திகள் இல்லை.",
+    hostOnlyBadge: "நிகழ்ச்சியாளர் மட்டும்",
+    hostOnlyChatNotice:
+      "இந்த அறையில் நிகழ்ச்சியாளர் மட்டுமே செய்தி அனுப்ப முடியும். நீங்கள் செய்திகளை மட்டும் பார்க்கலாம்.",
   },
 };
 
-const INITIAL_MESSAGES = [
-  {
-    id: 1,
-    author: "Elena Vance",
-    isHost: true,
-    time: "10:12",
-    text: "Sharing the updated onboarding deck once Marcus confirms the API latency numbers.",
-  },
-  {
-    id: 2,
-    author: "Marcus Chen",
-    isHost: false,
-    time: "10:14",
-    text: "P95 media relay dropped to 18ms across US-West and EU-Central nodes.",
-  },
-  {
-    id: 3,
-    author: "Priya Nair",
-    isHost: false,
-    time: "10:15",
-    text: "Great, I will keep my mic muted while taking release notes.",
-  },
-];
+const INITIAL_MESSAGES = [];
 
 function formatTimer(totalSeconds) {
   const hrs = String(Math.floor(totalSeconds / 3600)).padStart(2, "0");
@@ -108,6 +96,53 @@ function MicIcon({ muted }) {
   );
 }
 
+function getInitialsFromName(name) {
+  const parts = String(name || "TF")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return (parts[0] || "TF").slice(0, 2).toUpperCase();
+}
+
+function VideoStream({ stream, muted = false, hiddenVideo = false, className = "" }) {
+  const videoRef = useRef(null);
+
+  useEffect(() => {
+    if (videoRef.current && stream) {
+      videoRef.current.srcObject = stream;
+    }
+  }, [stream]);
+
+  return (
+    <video
+      ref={videoRef}
+      autoPlay
+      playsInline
+      muted={muted}
+      className={className}
+      style={
+        hiddenVideo
+          ? {
+              position: "absolute",
+              width: "1px",
+              height: "1px",
+              opacity: 0,
+              pointerEvents: "none",
+            }
+          : {
+              width: "100%",
+              height: "100%",
+              objectFit: "cover",
+              display: "block",
+            }
+      }
+    />
+  );
+}
+
 function RoomApp() {
   const [isOpen, setIsOpen] = useState(window.location.hash === "#room");
   const [roomInfo, setRoomInfo] = useState({
@@ -122,13 +157,33 @@ function RoomApp() {
   const [activeTab, setActiveTab] = useState("chat");
   const [isRecording, setIsRecording] = useState(true);
   const [recSeconds, setRecSeconds] = useState(42 * 60 + 18); // Starts at 00:42:18
-  const [activeSpeakerId, setActiveSpeakerId] = useState("elena");
+  const [activeSpeakerId, setActiveSpeakerId] = useState("local");
   const [isSpotlight, setIsSpotlight] = useState(false);
 
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(true);
-  const [screenShareOn, setScreenShareOn] = useState(true);
+  const [screenShareOn, setScreenShareOn] = useState(false);
   const [handRaised, setHandRaised] = useState(false);
+
+  const [rtcState, setRtcState] = useState(() =>
+    window.TFWebRTC
+      ? window.TFWebRTC.getSessionState()
+      : { connected: false, peers: [], localStream: null, myUid: null, roomData: null }
+  );
+
+  useEffect(() => {
+    if (!window.TFWebRTC) return undefined;
+    return window.TFWebRTC.subscribe((nextState) => {
+      setRtcState(nextState);
+      if (nextState.connected) {
+        setMicOn(nextState.audioEnabled);
+        setCamOn(nextState.videoEnabled);
+        if (Array.isArray(nextState.chatMessages)) {
+          setMessages(nextState.chatMessages);
+        }
+      }
+    });
+  }, []);
 
   const [messages, setMessages] = useState(INITIAL_MESSAGES);
   const [draftMessage, setDraftMessage] = useState("");
@@ -144,12 +199,32 @@ function RoomApp() {
         setRoomInfo(event.detail);
         setCamOn(event.detail.mode !== "voice");
       }
+      setMessages(window.TFWebRTC?.getSessionState().chatMessages || []);
+      setDraftMessage("");
       setIsOpen(true);
       window.scrollTo({ top: 0, behavior: "instant" });
     };
 
+    const handleHostEnded = (event) => {
+      setIsOpen(false);
+      window.history.replaceState({}, "", window.location.pathname);
+      window.dispatchEvent(
+        new CustomEvent("tf:leave-room", {
+          detail: {
+            roomName: event.detail?.roomName || "",
+            endedByHost: true,
+            wasHost: false,
+          },
+        })
+      );
+    };
+
     window.addEventListener("tf:enter-room", handleEnterRoom);
-    return () => window.removeEventListener("tf:enter-room", handleEnterRoom);
+    window.addEventListener("tf:room-ended-by-host", handleHostEnded);
+    return () => {
+      window.removeEventListener("tf:enter-room", handleEnterRoom);
+      window.removeEventListener("tf:room-ended-by-host", handleHostEnded);
+    };
   }, []);
 
   // Hide lobby automatically if loaded directly with #room
@@ -178,72 +253,101 @@ function RoomApp() {
 
   if (!isOpen) return null;
 
-  const participants = [
-    {
-      id: "elena",
-      name: "Elena Vance",
-      initials: "EV",
-      role: t.host,
-      roleAccent: true,
-      bgClass: "room-tile-bg-elena",
-      micState: "active",
-      camEnabled: true,
-      hand: false,
-    },
-    {
-      id: "marcus",
-      name: "Marcus Chen",
-      initials: "MC",
-      role: "Eng Lead",
-      roleAccent: false,
-      bgClass: "room-tile-bg-marcus",
-      micState: "idle",
-      camEnabled: true,
-      hand: false,
-    },
-    {
-      id: "priya",
-      name: "Priya Nair",
-      initials: "PN",
-      role: "Product",
-      roleAccent: false,
-      bgClass: "room-tile-bg-priya",
-      micState: "muted",
-      camEnabled: true,
-      hand: false,
-    },
-    {
-      id: "devon",
-      name: "Devon Brooks",
-      initials: "DB",
-      role: t.you,
-      roleAccent: true,
-      bgClass: "room-tile-bg-devon",
-      micState: micOn ? "active" : "muted",
-      camEnabled: camOn,
-      hand: handRaised,
-    },
+  let cachedProfile = null;
+  try {
+    cachedProfile = JSON.parse(localStorage.getItem("tfUserProfile") || "null");
+  } catch {
+    cachedProfile = null;
+  }
+
+  const localName = cachedProfile?.username || cachedProfile?.email || t.you;
+  const hostUid = rtcState.roomData?.hostUid || null;
+  const isLocalHost = hostUid
+    ? Boolean(rtcState.myUid && hostUid === rtcState.myUid)
+    : roomInfo.isHost !== false;
+  const allowMemberChat =
+    rtcState.roomData && typeof rtcState.roomData.allowMemberChat === "boolean"
+      ? rtcState.roomData.allowMemberChat
+      : roomInfo.allowMemberChat !== false;
+  const canSendChat = allowMemberChat || isLocalHost;
+  const tileBgClasses = [
+    "room-tile-bg-elena",
+    "room-tile-bg-marcus",
+    "room-tile-bg-priya",
+    "room-tile-bg-devon",
   ];
 
-  const visibleParticipants = isSpotlight
-    ? participants.filter((p) => p.id === activeSpeakerId)
-    : participants;
+  const localParticipant = {
+    id: rtcState.myUid || "local",
+    isLocal: true,
+    name: localName,
+    initials: getInitialsFromName(localName),
+    role: isLocalHost ? `${t.host} · ${t.you}` : t.you,
+    roleAccent: true,
+    bgClass: "room-tile-bg-devon",
+    micState: micOn ? "active" : "muted",
+    camEnabled: camOn,
+    hand: handRaised,
+    stream: rtcState.localStream || null,
+  };
+
+  const remoteParticipants = (rtcState.peers || []).slice(0, 15).map((peer, index) => {
+    const peerIsHost = Boolean(hostUid && peer.uid === hostUid);
+    return {
+      id: peer.uid,
+      isLocal: false,
+      name: peer.name || "Guest",
+      initials: getInitialsFromName(peer.name),
+      role: peerIsHost ? t.host : "Member",
+      roleAccent: peerIsHost,
+      bgClass: tileBgClasses[index % tileBgClasses.length],
+      micState: peer.audioEnabled ? "active" : "muted",
+      camEnabled: peer.videoEnabled,
+      hand: false,
+      stream: peer.stream || null,
+    };
+  });
+
+  const participants = [localParticipant, ...remoteParticipants];
+
+  const spotlightPerson =
+    participants.find((p) => p.id === activeSpeakerId) || participants[0];
+  const visibleParticipants =
+    isSpotlight && spotlightPerson ? [spotlightPerson] : participants;
 
   const handleSendMessage = (event) => {
     event.preventDefault();
+    if (!canSendChat) {
+      triggerGlobalToast(t.hostOnlyChatNotice);
+      return;
+    }
+
     const cleaned = draftMessage.trim();
     if (!cleaned) return;
 
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: Date.now(),
-        author: "Devon Brooks",
-        isHost: false,
-        time: getCurrentTime(),
-        text: cleaned,
-      },
-    ]);
+    if (
+      window.TFWebRTC?.getSessionState().connected &&
+      window.TFWebRTC?.sendRoomChatMessage
+    ) {
+      const result = window.TFWebRTC.sendRoomChatMessage(cleaned);
+      if (!result?.ok) {
+        if (result?.reason === "HOST_ONLY") {
+          triggerGlobalToast(t.hostOnlyChatNotice);
+        }
+        return;
+      }
+    } else {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: Date.now(),
+          author: localName,
+          isHost: isLocalHost,
+          time: getCurrentTime(),
+          text: cleaned,
+        },
+      ]);
+    }
     setDraftMessage("");
   };
 
@@ -260,15 +364,30 @@ function RoomApp() {
       document.execCommand("copy");
       document.body.removeChild(area);
     }
-    triggerGlobalToast("Room invite copied to clipboard");
+    triggerGlobalToast("Room link copied.");
   };
 
-  const handleLeaveCall = () => {
-    setIsOpen(false);
-    if (window.location.hash === "#room") {
-      history.replaceState(null, "", window.location.pathname);
+  const handleLeaveCall = async () => {
+    const activeRoomId = rtcState.roomId || roomInfo.roomId || "";
+
+    if (isLocalHost && window.TFWebRTC?.endRoomForAll) {
+      await window.TFWebRTC.endRoomForAll();
+    } else if (window.TFWebRTC?.leaveSecureRoom) {
+      await window.TFWebRTC.leaveSecureRoom();
     }
-    window.dispatchEvent(new CustomEvent("tf:leave-room"));
+
+    setIsOpen(false);
+    window.history.replaceState({}, "", window.location.pathname);
+    window.dispatchEvent(
+      new CustomEvent("tf:leave-room", {
+        detail: {
+          roomId: activeRoomId,
+          roomName: roomInfo.roomName,
+          endedByHost: isLocalHost,
+          wasHost: isLocalHost,
+        },
+      })
+    );
   };
 
   return (
@@ -364,14 +483,23 @@ function RoomApp() {
                   onClick={() => setActiveSpeakerId(person.id)}
                 >
                   <div className={`room-tile-backdrop ${person.bgClass}`}>
-                    <div className="room-avatar-circle">{person.initials}</div>
+                    {person.stream && (
+                      <VideoStream
+                        stream={person.stream}
+                        muted={person.isLocal}
+                        hiddenVideo={!person.camEnabled}
+                      />
+                    )}
+                    {(!person.stream || !person.camEnabled) && (
+                      <div className="room-avatar-circle">{person.initials}</div>
+                    )}
                   </div>
 
                   {!person.camEnabled && (
                     <span className="room-cam-off-tag">{t.cameraOff}</span>
                   )}
 
-                  {person.id === "devon" && screenShareOn && (
+                  {person.isLocal && screenShareOn && (
                     <span className="room-screen-banner">{t.sharingScreen}</span>
                   )}
 
@@ -487,41 +615,60 @@ function RoomApp() {
           {activeTab === "chat" ? (
             <>
               <div className="room-chat-list">
-                {messages.map((msg) => (
-                  <div key={msg.id} className="room-chat-item">
-                    <div className="room-chat-meta">
-                      <span className={`room-chat-author ${msg.isHost ? "is-host" : ""}`}>
-                        {msg.author}
-                      </span>
-                      <span className="room-chat-time">{msg.time}</span>
-                    </div>
-                    <p className="room-chat-text">{msg.text}</p>
+                {messages.length === 0 ? (
+                  <div className="room-chat-empty">
+                    {canSendChat ? t.noMessages : t.noHostMessages}
                   </div>
-                ))}
+                ) : (
+                  messages.map((msg) => (
+                    <div key={msg.id} className="room-chat-item">
+                      <div className="room-chat-meta">
+                        <span className={`room-chat-author ${msg.isHost ? "is-host" : ""}`}>
+                          {msg.author}
+                        </span>
+                        <span className="room-chat-time">{msg.time}</span>
+                      </div>
+                      <p className="room-chat-text">{msg.text}</p>
+                    </div>
+                  ))
+                )}
                 <div ref={chatEndRef} />
               </div>
 
-              <form className="room-composer" onSubmit={handleSendMessage}>
-                <label htmlFor="roomChatInput" className="room-composer-label">
-                  {t.messageToRoom}
-                </label>
-                <div className="room-composer-row">
-                  <input
-                    id="roomChatInput"
-                    type="text"
-                    className="room-composer-input"
-                    placeholder={t.writeMessage}
-                    value={draftMessage}
-                    onChange={(e) => setDraftMessage(e.target.value)}
-                    autoComplete="off"
-                  />
-                  <button type="submit" className="room-send-btn" aria-label="Send message">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                      <polygon points="5 3 19 12 5 21 5 3" />
-                    </svg>
-                  </button>
+              {canSendChat ? (
+                <form className="room-composer" onSubmit={handleSendMessage}>
+                  <label htmlFor="roomChatInput" className="room-composer-label">
+                    {t.messageToRoom}
+                    {!allowMemberChat && isLocalHost && (
+                      <span className="room-chat-mode-tag">{t.hostOnlyBadge}</span>
+                    )}
+                  </label>
+                  <div className="room-composer-row">
+                    <input
+                      id="roomChatInput"
+                      type="text"
+                      className="room-composer-input"
+                      placeholder={t.writeMessage}
+                      value={draftMessage}
+                      onChange={(e) => setDraftMessage(e.target.value)}
+                      autoComplete="off"
+                    />
+                    <button type="submit" className="room-send-btn" aria-label="Send message">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <polygon points="5 3 19 12 5 21 5 3" />
+                      </svg>
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="room-chat-locked" role="status">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                  <span>{t.hostOnlyChatNotice}</span>
                 </div>
-              </form>
+              )}
             </>
           ) : (
             <div className="room-people-list">
@@ -550,9 +697,12 @@ function RoomApp() {
           <button
             type="button"
             className={`room-ctrl-btn ${micOn ? "is-green" : "is-red"}`}
-            onClick={() => {
-              setMicOn((prev) => !prev);
-              triggerGlobalToast(micOn ? "Microphone muted" : "Microphone unmuted");
+            onClick={async () => {
+              const nextMic = window.TFWebRTC?.getSessionState().connected
+                ? await window.TFWebRTC.toggleLocalAudio()
+                : !micOn;
+              setMicOn(nextMic);
+              triggerGlobalToast(nextMic ? "Microphone unmuted" : "Microphone muted");
             }}
             title={micOn ? "Mute microphone" : "Unmute microphone"}
             aria-label="Toggle microphone"
@@ -563,9 +713,12 @@ function RoomApp() {
           <button
             type="button"
             className={`room-ctrl-btn ${camOn ? "" : "is-red"}`}
-            onClick={() => {
-              setCamOn((prev) => !prev);
-              triggerGlobalToast(camOn ? "Camera turned off" : "Camera turned on");
+            onClick={async () => {
+              const nextCam = window.TFWebRTC?.getSessionState().connected
+                ? await window.TFWebRTC.toggleLocalVideo()
+                : !camOn;
+              setCamOn(nextCam);
+              triggerGlobalToast(nextCam ? "Camera turned on" : "Camera turned off");
             }}
             title={camOn ? "Turn off camera" : "Turn on camera"}
             aria-label="Toggle camera"
@@ -640,7 +793,9 @@ function RoomApp() {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
             </svg>
-            <span className="room-mobile-chat-badge">{messages.length}</span>
+            {messages.length > 0 && (
+              <span className="room-mobile-chat-badge">{messages.length}</span>
+            )}
           </button>
 
           <span className="room-dock-divider" aria-hidden="true"></span>
