@@ -24,6 +24,10 @@ const TRANSLATIONS = {
     hostOnlyChatNotice:
       "Only the host can send messages in this room. You can view host messages here.",
     videoLockedVoice: "Camera is off for voice calls",
+    sharingScreenRemote: "Sharing screen",
+    screenShareUnsupported: "Screen sharing is not supported on this device or browser.",
+    screenShareCancelled: "Screen sharing was cancelled.",
+    screenShareFailed: "Unable to start screen sharing. Please try again.",
   },
   ta: {
     encrypted: "HD மறைகுறியாக்கம்",
@@ -48,6 +52,10 @@ const TRANSLATIONS = {
     hostOnlyChatNotice:
       "இந்த அறையில் நிகழ்ச்சியாளர் மட்டுமே செய்தி அனுப்ப முடியும். நீங்கள் செய்திகளை மட்டும் பார்க்கலாம்.",
     videoLockedVoice: "குரல் அழைப்பில் கேமரா முடக்கப்பட்டுள்ளது",
+    sharingScreenRemote: "திரையைப் பகிர்கிறார்",
+    screenShareUnsupported: "இந்த சாதனம் அல்லது உலாவியில் திரைப் பகிர்வு ஆதரிக்கப்படவில்லை.",
+    screenShareCancelled: "திரைப் பகிர்வு ரத்து செய்யப்பட்டது.",
+    screenShareFailed: "திரைப் பகிர்வைத் தொடங்க முடியவில்லை. மீண்டும் முயற்சிக்கவும்.",
   },
 };
 
@@ -104,14 +112,23 @@ function getInitialsFromName(name) {
   return (parts[0] || "TF").slice(0, 2).toUpperCase();
 }
 
-function VideoStream({ stream, muted = false, hiddenVideo = false, className = "" }) {
+function VideoStream({
+  stream,
+  muted = false,
+  hiddenVideo = false,
+  fit = "cover",
+  className = "",
+}) {
   const videoRef = useRef(null);
 
   useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
+    const el = videoRef.current;
+    if (!el || !stream) return;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
     }
-  }, [stream]);
+    el.play?.().catch(() => {});
+  }, [stream, hiddenVideo]);
 
   return (
     <video
@@ -132,7 +149,8 @@ function VideoStream({ stream, muted = false, hiddenVideo = false, className = "
           : {
               width: "100%",
               height: "100%",
-              objectFit: "cover",
+              objectFit: fit,
+              backgroundColor: fit === "contain" ? "#050608" : "transparent",
               display: "block",
             }
       }
@@ -310,6 +328,64 @@ function useLiveSpeakers(isOpen, rtcState, micOn) {
   return speakerState;
 }
 
+function ParticipantAvatar({ photoURL, name, initials }) {
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [photoURL]);
+
+  if (!photoURL || imgError) {
+    return <div className="room-avatar-circle">{initials}</div>;
+  }
+
+  return (
+    <>
+      <div className="room-avatar-color-bg" aria-hidden="true">
+        <img
+          src={photoURL}
+          alt=""
+          referrerPolicy="no-referrer"
+          className="room-avatar-color-img"
+        />
+      </div>
+      <div className="room-avatar-circle has-photo">
+        <img
+          src={photoURL}
+          alt={`${name || "Member"} profile`}
+          referrerPolicy="no-referrer"
+          className="room-avatar-photo"
+          onError={() => setImgError(true)}
+        />
+      </div>
+    </>
+  );
+}
+
+function SmallPersonAvatar({ photoURL, name, initials }) {
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [photoURL]);
+
+  if (!photoURL || imgError) {
+    return <span className="room-person-avatar">{initials}</span>;
+  }
+
+  return (
+    <span className="room-person-avatar has-photo">
+      <img
+        src={photoURL}
+        alt={`${name || "Member"} profile`}
+        referrerPolicy="no-referrer"
+        className="room-person-avatar-img"
+        onError={() => setImgError(true)}
+      />
+    </span>
+  );
+}
+
 function RoomApp() {
   const [isOpen, setIsOpen] = useState(window.location.hash === "#room");
   const [roomInfo, setRoomInfo] = useState({
@@ -345,6 +421,7 @@ function RoomApp() {
         const voiceRoom = nextState.roomData?.callMode === "voice";
         setMicOn(nextState.audioEnabled);
         setCamOn(voiceRoom ? false : nextState.videoEnabled);
+        setScreenShareOn(Boolean(nextState.screenSharing));
         if (Array.isArray(nextState.chatMessages)) {
           setMessages(nextState.chatMessages);
         }
@@ -367,6 +444,7 @@ function RoomApp() {
         setCamOn(event.detail.mode !== "voice");
       }
       setMessages(window.TFWebRTC?.getSessionState().chatMessages || []);
+      setScreenShareOn(Boolean(window.TFWebRTC?.getSessionState().screenSharing));
       setDraftMessage("");
       setIsOpen(true);
       window.scrollTo({ top: 0, behavior: "instant" });
@@ -467,19 +545,30 @@ function RoomApp() {
     "room-tile-bg-devon",
   ];
 
+  const isLocalScreenSharing = Boolean(
+    rtcState.connected ? rtcState.screenSharing : screenShareOn
+  );
+
+  const localPhotoURL = cachedProfile?.photoURL || "";
+
   const localParticipant = {
     id: rtcState.myUid || "local",
     isLocal: true,
     isHost: isLocalHost,
     name: localName,
     initials: getInitialsFromName(localName),
+    photoURL: localPhotoURL,
     role: isLocalHost ? `${t.host} · ${t.you}` : t.you,
     roleAccent: true,
     bgClass: "room-tile-bg-devon",
     micState: micOn ? "active" : "muted",
     camEnabled: effectiveCamOn,
+    screenSharing: isLocalScreenSharing,
     hand: handRaised,
-    stream: rtcState.localStream || null,
+    stream:
+      isLocalScreenSharing && rtcState.screenStream
+        ? rtcState.screenStream
+        : rtcState.localStream || null,
   };
 
   const remoteParticipants = (rtcState.peers || []).slice(0, 15).map((peer, index) => {
@@ -490,11 +579,13 @@ function RoomApp() {
       isHost: peerIsHost,
       name: peer.name || "Guest",
       initials: getInitialsFromName(peer.name),
+      photoURL: peer.photoURL || "",
       role: peerIsHost ? t.host : "Member",
       roleAccent: peerIsHost,
       bgClass: tileBgClasses[index % tileBgClasses.length],
       micState: peer.audioEnabled ? "active" : "muted",
       camEnabled: isVoiceOnly ? false : peer.videoEnabled,
+      screenSharing: Boolean(peer.screenSharing),
       hand: false,
       stream: peer.stream || null,
     };
@@ -719,10 +810,13 @@ function RoomApp() {
                 person.micState !== "muted" && speakingIds.includes(person.id);
               const showMicBadge =
                 person.micState === "muted" || isLiveSpeaking;
+              const hasVisibleVideo = Boolean(
+                person.screenSharing || person.camEnabled
+              );
               return (
                 <article
                   key={person.id}
-                  className={`room-video-tile ${isLiveSpeaking ? "is-speaking is-live-speaking" : ""}`}
+                  className={`room-video-tile ${isLiveSpeaking ? "is-speaking is-live-speaking" : ""} ${person.screenSharing ? "is-screen-sharing" : ""}`}
                   onClick={() => setActiveSpeakerId(person.id)}
                 >
                   <div className={`room-tile-backdrop ${person.bgClass}`}>
@@ -730,20 +824,29 @@ function RoomApp() {
                       <VideoStream
                         stream={person.stream}
                         muted={person.isLocal}
-                        hiddenVideo={!person.camEnabled}
+                        hiddenVideo={!hasVisibleVideo}
+                        fit={person.screenSharing ? "contain" : "cover"}
                       />
                     )}
-                    {(!person.stream || !person.camEnabled) && (
-                      <div className="room-avatar-circle">{person.initials}</div>
+                    {(!person.stream || !hasVisibleVideo) && (
+                      <ParticipantAvatar
+                        photoURL={person.photoURL}
+                        name={person.name}
+                        initials={person.initials}
+                      />
                     )}
                   </div>
 
-                  {!person.camEnabled && (
+                  {!person.camEnabled && !person.screenSharing && (
                     <span className="room-cam-off-tag">{t.cameraOff}</span>
                   )}
 
-                  {person.isLocal && screenShareOn && (
-                    <span className="room-screen-banner">{t.sharingScreen}</span>
+                  {person.screenSharing && (
+                    <span className="room-screen-banner">
+                      {person.isLocal
+                        ? t.sharingScreen
+                        : `${person.name} · ${t.sharingScreenRemote}`}
+                    </span>
                   )}
 
                   {person.hand && (
@@ -941,7 +1044,11 @@ function RoomApp() {
               {participants.map((person) => (
                 <div key={person.id} className="room-person-row">
                   <div className="room-person-info">
-                    <span className="room-person-avatar">{person.initials}</span>
+                    <SmallPersonAvatar
+                      photoURL={person.photoURL}
+                      name={person.name}
+                      initials={person.initials}
+                    />
                     <div>
                       <div className="room-person-name">{person.name}</div>
                       <div className="room-person-role">{person.role}</div>
@@ -1008,12 +1115,30 @@ function RoomApp() {
           <button
             type="button"
             className={`room-ctrl-btn ${screenShareOn ? "is-green" : ""}`}
-            onClick={() => {
-              setScreenShareOn((prev) => !prev);
-              triggerGlobalToast(screenShareOn ? "Stopped screen sharing" : "Screen sharing started");
+            onClick={async () => {
+              if (!window.TFWebRTC?.getSessionState().connected) {
+                triggerGlobalToast("Join an active room to share your screen.");
+                return;
+              }
+              try {
+                const isSharing = await window.TFWebRTC.toggleScreenShare();
+                setScreenShareOn(isSharing);
+                triggerGlobalToast(
+                  isSharing ? "Screen sharing started." : "Stopped screen sharing."
+                );
+              } catch (err) {
+                if (err?.message === "SCREEN_SHARE_UNSUPPORTED") {
+                  triggerGlobalToast(t.screenShareUnsupported);
+                } else if (err?.message === "SCREEN_SHARE_CANCELLED") {
+                  triggerGlobalToast(t.screenShareCancelled);
+                } else {
+                  console.error("Screen share error:", err);
+                  triggerGlobalToast(t.screenShareFailed);
+                }
+              }
             }}
-            title="Toggle screen share"
-            aria-label="Toggle screen share"
+            title={screenShareOn ? "Stop sharing screen" : "Share screen"}
+            aria-label={screenShareOn ? "Stop sharing screen" : "Share screen"}
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <rect x="2" y="3" width="20" height="14" rx="2" />

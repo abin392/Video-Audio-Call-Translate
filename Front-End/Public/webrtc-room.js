@@ -146,6 +146,8 @@ const session = {
   myUid: null,
   pinProof: "",
   localStream: null,
+  screenStream: null,
+  screenSharing: false,
   audioEnabled: true,
   videoEnabled: true,
   chatMessages: [],
@@ -177,6 +179,8 @@ export function getSessionState() {
     myUid: session.myUid,
     pinProof: session.pinProof,
     localStream: session.localStream,
+    screenStream: session.screenStream,
+    screenSharing: session.screenSharing,
     audioEnabled: session.audioEnabled,
     videoEnabled: session.videoEnabled,
     allowMemberChat: session.roomData?.allowMemberChat !== false,
@@ -188,6 +192,7 @@ export function getSessionState() {
       photoURL: entry.info?.photoURL || "",
       audioEnabled: entry.info?.audioEnabled !== false,
       videoEnabled: entry.info?.videoEnabled !== false,
+      screenSharing: Boolean(entry.info?.screenSharing),
       stream: entry.stream || null,
       connectionState: entry.pc?.connectionState || "connecting",
     })),
@@ -306,18 +311,45 @@ function getOrCreatePeer(remoteUid, remoteInfo) {
     }
   };
 
+  const activeScreenTrack = session.screenStream?.getVideoTracks?.()[0] || null;
+
   if (session.localStream) {
     session.localStream.getTracks().forEach((track) => {
-      pc.addTrack(track, session.localStream);
+      if (activeScreenTrack && track.kind === "video") {
+        entry.screenSender = pc.addTrack(activeScreenTrack, session.localStream);
+      } else {
+        pc.addTrack(track, session.localStream);
+      }
     });
   }
 
+  if (
+    activeScreenTrack &&
+    (!session.localStream || session.localStream.getVideoTracks().length === 0)
+  ) {
+    entry.screenSender = pc.addTrack(
+      activeScreenTrack,
+      session.localStream || session.screenStream
+    );
+  }
+
   pc.ontrack = (event) => {
-    const incomingStream = event.streams && event.streams[0];
-    if (incomingStream) {
-      entry.stream = incomingStream;
-    } else if (event.track) {
-      remoteStream.addTrack(event.track);
+    const incomingTrack = event.track;
+    if (incomingTrack) {
+      remoteStream
+        .getTracks()
+        .filter((t) => t.kind === incomingTrack.kind && t.id !== incomingTrack.id)
+        .forEach((t) => remoteStream.removeTrack(t));
+      if (!remoteStream.getTracks().some((t) => t.id === incomingTrack.id)) {
+        remoteStream.addTrack(incomingTrack);
+      }
+      entry.stream = remoteStream;
+    } else if (event.streams && event.streams[0]) {
+      event.streams[0].getTracks().forEach((t) => {
+        if (!remoteStream.getTracks().some((et) => et.id === t.id)) {
+          remoteStream.addTrack(t);
+        }
+      });
       entry.stream = remoteStream;
     }
     notifyListeners();
@@ -352,7 +384,7 @@ async function initiateOfferToPeer(remoteUid, entry) {
     }
     const offer = await entry.pc.createOffer({
       offerToReceiveAudio: true,
-      offerToReceiveVideo: session.roomData?.callMode !== "voice",
+      offerToReceiveVideo: true,
     });
     await entry.pc.setLocalDescription(offer);
     await sendSignal(session.roomId, remoteUid, "offer", offer);
@@ -476,6 +508,7 @@ export async function joinSecureRoom({
       sessionNonce: generateSecureToken(4),
       audioEnabled: hasAudioTrack,
       videoEnabled: hasVideoTrack,
+      screenSharing: false,
       joinedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -616,6 +649,15 @@ export async function leaveSecureRoom() {
   for (const remoteUid of Array.from(session.peers.keys())) {
     closePeer(remoteUid);
   }
+
+  if (session.screenStream) {
+    session.screenStream.getTracks().forEach((track) => {
+      track.onended = null;
+      track.stop();
+    });
+    session.screenStream = null;
+  }
+  session.screenSharing = false;
 
   if (session.localStream) {
     session.localStream.getTracks().forEach((track) => track.stop());
@@ -889,6 +931,170 @@ export function watchRoomActiveStatus(roomId, onChange) {
   };
 }
 
+async function renegotiateWithPeer(remoteUid, entry) {
+  if (!session.roomId || !entry?.pc) return;
+  try {
+    const offer = await entry.pc.createOffer({
+      offerToReceiveAudio: true,
+      offerToReceiveVideo: true,
+    });
+    await entry.pc.setLocalDescription(offer);
+    await sendSignal(session.roomId, remoteUid, "offer", offer);
+  } catch (err) {
+    console.error("Screen share renegotiation error:", err);
+  }
+}
+
+function findVideoSenderAndTransceiver(pc, entry) {
+  const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
+  const videoTransceiver = transceivers.find(
+    (tr) =>
+      tr.sender?.track?.kind === "video" ||
+      tr.receiver?.track?.kind === "video" ||
+      (entry.screenSender && tr.sender === entry.screenSender)
+  );
+  const videoSender =
+    entry.screenSender ||
+    videoTransceiver?.sender ||
+    pc.getSenders().find((s) => s.track?.kind === "video") ||
+    null;
+
+  return { videoSender, videoTransceiver };
+}
+
+export async function startScreenShare() {
+  if (!session.roomId || !session.myUid) {
+    throw new Error("NOT_IN_ROOM");
+  }
+  if (
+    !navigator.mediaDevices ||
+    typeof navigator.mediaDevices.getDisplayMedia !== "function"
+  ) {
+    throw new Error("SCREEN_SHARE_UNSUPPORTED");
+  }
+  if (session.screenSharing && session.screenStream) {
+    return true;
+  }
+
+  let screenStream;
+  try {
+    screenStream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        cursor: "always",
+        frameRate: { ideal: 30, max: 60 },
+      },
+      audio: false,
+    });
+  } catch (err) {
+    if (err?.name === "NotAllowedError" || err?.name === "AbortError") {
+      throw new Error("SCREEN_SHARE_CANCELLED");
+    }
+    throw err;
+  }
+
+  const screenTrack = screenStream.getVideoTracks()[0];
+  if (!screenTrack) {
+    screenStream.getTracks().forEach((t) => t.stop());
+    throw new Error("SCREEN_SHARE_FAILED");
+  }
+
+  screenTrack.onended = () => {
+    stopScreenShare().catch(() => {});
+  };
+
+  session.screenStream = screenStream;
+  session.screenSharing = true;
+
+  for (const [remoteUid, entry] of session.peers.entries()) {
+    try {
+      const { videoSender, videoTransceiver } = findVideoSenderAndTransceiver(
+        entry.pc,
+        entry
+      );
+
+      if (videoSender) {
+        await videoSender.replaceTrack(screenTrack);
+        entry.screenSender = videoSender;
+
+        if (
+          videoTransceiver &&
+          videoTransceiver.direction !== "sendrecv" &&
+          videoTransceiver.direction !== "sendonly"
+        ) {
+          videoTransceiver.direction = "sendrecv";
+          await renegotiateWithPeer(remoteUid, entry);
+        }
+      } else {
+        entry.screenSender = entry.pc.addTrack(
+          screenTrack,
+          session.localStream || screenStream
+        );
+        await renegotiateWithPeer(remoteUid, entry);
+      }
+    } catch (err) {
+      console.error("Attach screen track to peer error:", err);
+    }
+  }
+
+  updateDoc(doc(db, "rooms", session.roomId, "participants", session.myUid), {
+    screenSharing: true,
+  }).catch(() => {});
+
+  notifyListeners();
+  return true;
+}
+
+export async function stopScreenShare() {
+  if (!session.screenSharing && !session.screenStream) {
+    return false;
+  }
+
+  if (session.screenStream) {
+    session.screenStream.getTracks().forEach((track) => {
+      track.onended = null;
+      track.stop();
+    });
+    session.screenStream = null;
+  }
+  session.screenSharing = false;
+
+  const isVoiceOnly = session.roomData?.callMode === "voice";
+  const cameraTrack = !isVoiceOnly
+    ? session.localStream?.getVideoTracks?.()[0] || null
+    : null;
+
+  if (cameraTrack) {
+    cameraTrack.enabled = session.videoEnabled;
+  }
+
+  for (const [, entry] of session.peers.entries()) {
+    try {
+      const { videoSender } = findVideoSenderAndTransceiver(entry.pc, entry);
+      if (videoSender) {
+        await videoSender.replaceTrack(cameraTrack);
+      }
+    } catch (err) {
+      console.error("Restore camera track error:", err);
+    }
+  }
+
+  if (session.roomId && session.myUid) {
+    updateDoc(doc(db, "rooms", session.roomId, "participants", session.myUid), {
+      screenSharing: false,
+    }).catch(() => {});
+  }
+
+  notifyListeners();
+  return false;
+}
+
+export async function toggleScreenShare() {
+  if (session.screenSharing) {
+    return stopScreenShare();
+  }
+  return startScreenShare();
+}
+
 // Expose globally so both home.js and Babel/React room.js can use it seamlessly
 window.TFWebRTC = {
   MAX_ROOM_MEMBERS,
@@ -902,6 +1108,9 @@ window.TFWebRTC = {
   watchRoomActiveStatus,
   toggleLocalAudio,
   toggleLocalVideo,
+  startScreenShare,
+  stopScreenShare,
+  toggleScreenShare,
   sendRoomChatMessage,
   getSessionState,
   subscribe: subscribeWebRTC,
