@@ -148,6 +148,19 @@ const session = {
   localStream: null,
   screenStream: null,
   screenSharing: false,
+  handRaised: false,
+  networkStatus: "good",
+  networkMs: null,
+  qualityTier: "high",
+  appliedLocalVideoTier: null,
+  streamQuality: {
+    tier: "high",
+    videoLabel: "1080p60",
+    audioTier: "high",
+    codecLabel: "Opus 48kHz",
+    videoKbps: null,
+    audioKbps: null,
+  },
   audioEnabled: true,
   videoEnabled: true,
   chatMessages: [],
@@ -181,21 +194,38 @@ export function getSessionState() {
     localStream: session.localStream,
     screenStream: session.screenStream,
     screenSharing: session.screenSharing,
+    handRaised: session.handRaised,
+    networkStatus: session.networkStatus,
+    networkMs: session.networkMs,
+    qualityTier: session.qualityTier,
+    streamQuality: session.streamQuality,
     audioEnabled: session.audioEnabled,
     videoEnabled: session.videoEnabled,
     allowMemberChat: session.roomData?.allowMemberChat !== false,
     chatMessages: session.chatMessages,
     maxMembers: session.roomData?.maxMembers || MAX_ROOM_MEMBERS,
-    peers: Array.from(session.peers.entries()).map(([uid, entry]) => ({
-      uid,
-      name: entry.info?.name || "Guest",
-      photoURL: entry.info?.photoURL || "",
-      audioEnabled: entry.info?.audioEnabled !== false,
-      videoEnabled: entry.info?.videoEnabled !== false,
-      screenSharing: Boolean(entry.info?.screenSharing),
-      stream: entry.stream || null,
-      connectionState: entry.pc?.connectionState || "connecting",
-    })),
+    peers: Array.from(session.peers.entries()).map(([uid, entry]) => {
+      const connState = entry.pc?.connectionState || "connecting";
+      const isPeerDisconnected =
+        connState === "disconnected" || connState === "failed";
+      return {
+        uid,
+        name: entry.info?.name || "Guest",
+        photoURL: entry.info?.photoURL || "",
+        audioEnabled: entry.info?.audioEnabled !== false,
+        videoEnabled: entry.info?.videoEnabled !== false,
+        screenSharing: Boolean(entry.info?.screenSharing),
+        handRaised: Boolean(entry.info?.handRaised),
+        networkStatus: isPeerDisconnected
+          ? "offline"
+          : entry.info?.networkStatus || "good",
+        networkMs:
+          typeof entry.info?.networkMs === "number" ? entry.info.networkMs : null,
+        streamQuality: entry.streamQuality || entry.info?.streamQuality || null,
+        stream: entry.stream || null,
+        connectionState: connState,
+      };
+    }),
   };
 }
 
@@ -257,6 +287,37 @@ function setupPeerDataChannel(remoteUid, entry, channel) {
 
       if (data.type === "room-ended" && senderIsHost) {
         handleHostEndedRoom();
+        return;
+      }
+
+      if (data.type === "hand-raise") {
+        const peerEntry = session.peers.get(remoteUid);
+        if (peerEntry) {
+          peerEntry.info = {
+            ...(peerEntry.info || {}),
+            handRaised: Boolean(data.raised),
+          };
+          notifyListeners();
+        }
+        return;
+      }
+
+      if (data.type === "network-status") {
+        const peerEntry = session.peers.get(remoteUid);
+        if (peerEntry) {
+          const allowed = ["good", "slow", "offline"];
+          const status = allowed.includes(data.status) ? data.status : "good";
+          peerEntry.info = {
+            ...(peerEntry.info || {}),
+            networkStatus: status,
+            networkMs: typeof data.ms === "number" ? data.ms : null,
+            streamQuality:
+              data.streamQuality && typeof data.streamQuality === "object"
+                ? data.streamQuality
+                : peerEntry.info?.streamQuality || null,
+          };
+          notifyListeners();
+        }
         return;
       }
 
@@ -509,6 +570,8 @@ export async function joinSecureRoom({
       audioEnabled: hasAudioTrack,
       videoEnabled: hasVideoTrack,
       screenSharing: false,
+      handRaised: false,
+      networkStatus: "good",
       joinedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -557,6 +620,7 @@ export async function joinSecureRoom({
       }
 
       const entry = getOrCreatePeer(uid, peerInfo);
+      entry.info = { ...(entry.info || {}), ...peerInfo };
 
       // Deterministic initiator rule prevents simultaneous offer collisions
       if (session.myUid.localeCompare(uid) > 0 && !entry.offerSent) {
@@ -658,6 +722,19 @@ export async function leaveSecureRoom() {
     session.screenStream = null;
   }
   session.screenSharing = false;
+  session.handRaised = false;
+  session.networkStatus = "good";
+  session.networkMs = null;
+  session.qualityTier = "high";
+  session.appliedLocalVideoTier = null;
+  session.streamQuality = {
+    tier: "high",
+    videoLabel: "1080p60",
+    audioTier: "high",
+    codecLabel: "Opus 48kHz",
+    videoKbps: null,
+    audioKbps: null,
+  };
 
   if (session.localStream) {
     session.localStream.getTracks().forEach((track) => track.stop());
@@ -1057,6 +1134,19 @@ export async function stopScreenShare() {
     session.screenStream = null;
   }
   session.screenSharing = false;
+  session.handRaised = false;
+  session.networkStatus = "good";
+  session.networkMs = null;
+  session.qualityTier = "high";
+  session.appliedLocalVideoTier = null;
+  session.streamQuality = {
+    tier: "high",
+    videoLabel: "1080p60",
+    audioTier: "high",
+    codecLabel: "Opus 48kHz",
+    videoKbps: null,
+    audioKbps: null,
+  };
 
   const isVoiceOnly = session.roomData?.callMode === "voice";
   const cameraTrack = !isVoiceOnly
@@ -1095,6 +1185,529 @@ export async function toggleScreenShare() {
   return startScreenShare();
 }
 
+export async function toggleHandRaise(forceState) {
+  const next =
+    typeof forceState === "boolean" ? forceState : !session.handRaised;
+  session.handRaised = next;
+
+  const payload = JSON.stringify({ type: "hand-raise", raised: next });
+  session.peers.forEach((entry) => {
+    if (entry.dataChannel && entry.dataChannel.readyState === "open") {
+      try {
+        entry.dataChannel.send(payload);
+      } catch {
+        // Ignore closed channel errors
+      }
+    }
+  });
+
+  if (session.roomId && session.myUid) {
+    updateDoc(doc(db, "rooms", session.roomId, "participants", session.myUid), {
+      handRaised: next,
+    }).catch(() => {});
+  }
+
+  notifyListeners();
+  return next;
+}
+
+export async function getNetworkLatencyMs() {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return { ms: null, source: "offline" };
+  }
+
+  // 1. Primary: Read real WebRTC audio/video transport RTT from active peer connections
+  const peerRtts = [];
+  for (const entry of session.peers.values()) {
+    const pc = entry?.pc;
+    if (!pc || pc.connectionState === "closed" || pc.connectionState === "failed") {
+      continue;
+    }
+
+    try {
+      const stats = await pc.getStats();
+      let rttSeconds = null;
+
+      // Prefer the active transport's selected candidate pair
+      stats.forEach((report) => {
+        if (rttSeconds !== null) return;
+        if (report.type === "transport" && report.selectedCandidatePairId) {
+          const pair = stats.get(report.selectedCandidatePairId);
+          if (
+            pair &&
+            typeof pair.currentRoundTripTime === "number" &&
+            pair.currentRoundTripTime > 0
+          ) {
+            rttSeconds = pair.currentRoundTripTime;
+          }
+        }
+      });
+
+      // Fallback to nominated/succeeded candidate pair
+      if (rttSeconds === null) {
+        stats.forEach((report) => {
+          if (rttSeconds !== null) return;
+          if (
+            report.type === "candidate-pair" &&
+            report.state === "succeeded" &&
+            (report.nominated || report.selected) &&
+            typeof report.currentRoundTripTime === "number" &&
+            report.currentRoundTripTime > 0
+          ) {
+            rttSeconds = report.currentRoundTripTime;
+          }
+        });
+      }
+
+      // Fallback to RTCP audio/video remote-inbound-rtp roundTripTime
+      if (rttSeconds === null) {
+        stats.forEach((report) => {
+          if (rttSeconds !== null) return;
+          if (
+            report.type === "remote-inbound-rtp" &&
+            typeof report.roundTripTime === "number" &&
+            report.roundTripTime > 0
+          ) {
+            rttSeconds = report.roundTripTime;
+          }
+        });
+      }
+
+      if (rttSeconds !== null) {
+        peerRtts.push(rttSeconds * 1000);
+      }
+    } catch {
+      // Ignore transient getStats errors during renegotiation
+    }
+  }
+
+  if (peerRtts.length > 0) {
+    const avgMs = peerRtts.reduce((sum, val) => sum + val, 0) / peerRtts.length;
+    return { ms: Math.max(1, Math.round(avgMs)), source: "webrtc" };
+  }
+
+  // 2. Fallback when solo in room: Measure live network/Wi-Fi RTT via lightweight HEAD ping
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3500);
+  const start = performance.now();
+
+  try {
+    await fetch(`${window.location.pathname}?_ping=${Date.now()}`, {
+      method: "HEAD",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    const elapsedMs = Math.max(1, Math.round(performance.now() - start));
+    return { ms: elapsedMs, source: "network" };
+  } catch {
+    const connRtt = navigator.connection?.rtt;
+    if (typeof connRtt === "number" && connRtt > 0) {
+      return { ms: Math.round(connRtt), source: "connection" };
+    }
+    return { ms: null, source: "offline" };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+const NETWORK_QUALITY_PROFILES = {
+  high: {
+    tier: "high",
+    status: "good",
+    targetHeight: 1080,
+    maxFramerate: 60,
+    videoLabel: "1080p60",
+    codecLabel: "Opus 48kHz",
+    videoMaxBitrate: 2500000,
+    audioMaxBitrate: 128000,
+  },
+  medium: {
+    tier: "medium",
+    status: "slow",
+    targetHeight: 460,
+    maxFramerate: 24,
+    videoLabel: "460p",
+    codecLabel: "Opus 32kHz",
+    videoMaxBitrate: 600000,
+    audioMaxBitrate: 48000,
+  },
+  low: {
+    tier: "low",
+    status: "offline",
+    targetHeight: 360,
+    maxFramerate: 15,
+    videoLabel: "360p",
+    codecLabel: "Opus 16kHz",
+    videoMaxBitrate: 250000,
+    audioMaxBitrate: 24000,
+  },
+};
+
+function resolveNetworkProfile(ms, isOffline = false) {
+  if (isOffline || (typeof ms === "number" && ms > 100)) {
+    return NETWORK_QUALITY_PROFILES.low;
+  }
+  if (typeof ms === "number" && ms > 20) {
+    return NETWORK_QUALITY_PROFILES.medium;
+  }
+  return NETWORK_QUALITY_PROFILES.high;
+}
+
+function formatMeasuredVideoLabel(height, fps, fallbackTier = "high") {
+  if (!height || height <= 0) {
+    return NETWORK_QUALITY_PROFILES[fallbackTier]?.videoLabel || "1080p60";
+  }
+
+  let normalizedHeight = Math.round(height);
+  if (normalizedHeight >= 1000) normalizedHeight = 1080;
+  else if (normalizedHeight >= 680 && normalizedHeight <= 760) normalizedHeight = 720;
+  else if (normalizedHeight >= 440 && normalizedHeight <= 490) {
+    normalizedHeight = fallbackTier === "medium" ? 460 : 480;
+  } else if (normalizedHeight >= 340 && normalizedHeight <= 380) {
+    normalizedHeight = 360;
+  }
+
+  const roundedFps = typeof fps === "number" && fps > 0 ? Math.round(fps) : 0;
+  if (roundedFps >= 45) return `${normalizedHeight}p60`;
+  if (roundedFps > 0 && normalizedHeight >= 720) {
+    return `${normalizedHeight}p${roundedFps}`;
+  }
+  return `${normalizedHeight}p`;
+}
+
+function resolveTierFromMetrics({ height, audioKbps, fallbackTier = "high" }) {
+  if (height > 0) {
+    if (height <= 380) return "low";
+    if (height <= 500) return "medium";
+    return "high";
+  }
+  if (typeof audioKbps === "number" && audioKbps > 0) {
+    if (audioKbps < 32) return "low";
+    if (audioKbps < 64) return "medium";
+    return "high";
+  }
+  return fallbackTier;
+}
+
+function computeDeltaKbps(prevMap, key, bytes, timestamp) {
+  if (typeof bytes !== "number" || typeof timestamp !== "number") return null;
+  const prev = prevMap.get(key);
+  prevMap.set(key, { bytes, timestamp });
+  if (!prev || timestamp <= prev.timestamp || bytes < prev.bytes) return null;
+  return Math.max(0, Math.round(((bytes - prev.bytes) * 8) / (timestamp - prev.timestamp)));
+}
+
+async function applyLocalTrackQuality(profile) {
+  if (!session.localStream) return;
+  const isVoiceOnly = session.roomData?.callMode === "voice";
+
+  // Match camera capture constraints to target quality (skip screen shares & voice rooms)
+  if (!isVoiceOnly && !session.screenSharing) {
+    const videoTrack = session.localStream.getVideoTracks()[0];
+    if (
+      videoTrack &&
+      videoTrack.readyState === "live" &&
+      typeof videoTrack.applyConstraints === "function" &&
+      session.appliedLocalVideoTier !== profile.tier
+    ) {
+      try {
+        await videoTrack.applyConstraints({
+          height: { ideal: profile.targetHeight },
+          frameRate: { ideal: profile.maxFramerate, max: profile.maxFramerate },
+        });
+        session.appliedLocalVideoTier = profile.tier;
+      } catch {
+        // Device camera does not support exact constraint; browser keeps closest supported mode
+        session.appliedLocalVideoTier = profile.tier;
+      }
+    }
+  }
+}
+
+async function applyPeerQualityParameters(entry, profile) {
+  const pc = entry?.pc;
+  if (!pc || pc.connectionState === "closed" || pc.connectionState === "failed") {
+    return;
+  }
+
+  const senders = pc.getSenders ? pc.getSenders() : [];
+  let appliedAny = false;
+
+  for (const sender of senders) {
+    if (!sender.track || typeof sender.getParameters !== "function") continue;
+
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+
+      if (sender.track.kind === "video") {
+        // Keep shared screen text crisp; scale camera streams to match network tier
+        if (!session.screenSharing) {
+          const trackHeight = sender.track.getSettings?.().height || profile.targetHeight;
+          const scaleFactor =
+            profile.tier === "high"
+              ? 1
+              : Math.max(1, Number((trackHeight / profile.targetHeight).toFixed(2)));
+          params.encodings[0].scaleResolutionDownBy = scaleFactor;
+          params.encodings[0].maxFramerate = profile.maxFramerate;
+        } else {
+          params.encodings[0].scaleResolutionDownBy = 1;
+        }
+        params.encodings[0].maxBitrate = profile.videoMaxBitrate;
+        params.degradationPreference =
+          profile.tier === "high" ? "balanced" : "maintain-framerate";
+      } else if (sender.track.kind === "audio") {
+        params.encodings[0].maxBitrate = profile.audioMaxBitrate;
+      }
+
+      await sender.setParameters(params);
+      appliedAny = true;
+    } catch {
+      // Ignore unsupported parameter fields on specific browsers
+    }
+  }
+
+  if (appliedAny && pc.connectionState === "connected") {
+    entry.appliedQualityTier = profile.tier;
+  }
+}
+
+async function measureIndividualChannelStats(profile) {
+  let localOutHeight = 0;
+  let localOutFps = 0;
+  let localVideoKbps = null;
+  let localAudioKbps = null;
+  let localCodecLabel = profile.codecLabel;
+  let anyPeerQualityChanged = false;
+
+  for (const entry of session.peers.values()) {
+    const pc = entry?.pc;
+    if (!pc || pc.connectionState === "closed" || pc.connectionState === "failed") {
+      continue;
+    }
+
+    if (!entry.prevStats) entry.prevStats = new Map();
+
+    try {
+      const stats = await pc.getStats();
+      let inHeight = 0;
+      let inFps = 0;
+      let inVideoKbps = null;
+      let inAudioKbps = null;
+      let inCodecLabel = null;
+
+      stats.forEach((report) => {
+        // Local outbound stream stats (what this user is streaming over WebRTC)
+        if (report.type === "outbound-rtp" && !report.isRemote) {
+          if (report.kind === "video") {
+            if (report.frameHeight > localOutHeight) {
+              localOutHeight = report.frameHeight;
+              localOutFps = report.framesPerSecond || localOutFps;
+            }
+            const kbps = computeDeltaKbps(
+              entry.prevStats,
+              `out-v-${report.id}`,
+              report.bytesSent,
+              report.timestamp
+            );
+            if (kbps !== null) localVideoKbps = Math.max(localVideoKbps || 0, kbps);
+          } else if (report.kind === "audio") {
+            const kbps = computeDeltaKbps(
+              entry.prevStats,
+              `out-a-${report.id}`,
+              report.bytesSent,
+              report.timestamp
+            );
+            if (kbps !== null) localAudioKbps = Math.max(localAudioKbps || 0, kbps);
+            if (report.codecId) {
+              const codec = stats.get(report.codecId);
+              if (codec?.clockRate) {
+                const khz = Math.round(codec.clockRate / 1000);
+                const name = (codec.mimeType || "audio/Opus").split("/")[1] || "Opus";
+                localCodecLabel = `${name.charAt(0).toUpperCase()}${name.slice(1)} ${khz}kHz`;
+              }
+            }
+          }
+        }
+
+        // Individual remote peer's inbound stream stats (what we receive from that peer)
+        if (report.type === "inbound-rtp" && !report.isRemote) {
+          if (report.kind === "video") {
+            if (report.frameHeight > inHeight) {
+              inHeight = report.frameHeight;
+              inFps = report.framesPerSecond || inFps;
+            }
+            const kbps = computeDeltaKbps(
+              entry.prevStats,
+              `in-v-${report.id}`,
+              report.bytesReceived,
+              report.timestamp
+            );
+            if (kbps !== null) inVideoKbps = kbps;
+          } else if (report.kind === "audio") {
+            const kbps = computeDeltaKbps(
+              entry.prevStats,
+              `in-a-${report.id}`,
+              report.bytesReceived,
+              report.timestamp
+            );
+            if (kbps !== null) inAudioKbps = kbps;
+            if (report.codecId) {
+              const codec = stats.get(report.codecId);
+              if (codec?.clockRate) {
+                const khz = Math.round(codec.clockRate / 1000);
+                const name = (codec.mimeType || "audio/Opus").split("/")[1] || "Opus";
+                inCodecLabel = `${name.charAt(0).toUpperCase()}${name.slice(1)} ${khz}kHz`;
+              }
+            }
+          }
+        }
+      });
+
+      const peerFallbackTier =
+        entry.info?.networkStatus === "offline"
+          ? "low"
+          : entry.info?.networkStatus === "slow"
+            ? "medium"
+            : entry.info?.streamQuality?.tier || "high";
+
+      const peerTier = resolveTierFromMetrics({
+        height: inHeight,
+        audioKbps: inAudioKbps,
+        fallbackTier: peerFallbackTier,
+      });
+
+      const nextPeerQuality = {
+        tier: peerTier,
+        videoLabel:
+          inHeight > 0
+            ? formatMeasuredVideoLabel(inHeight, inFps, peerTier)
+            : entry.info?.streamQuality?.videoLabel ||
+              NETWORK_QUALITY_PROFILES[peerTier].videoLabel,
+        audioTier:
+          typeof inAudioKbps === "number" && inAudioKbps > 0
+            ? inAudioKbps < 32
+              ? "low"
+              : inAudioKbps < 64
+                ? "medium"
+                : "high"
+            : peerTier,
+        codecLabel:
+          inCodecLabel ||
+          entry.info?.streamQuality?.codecLabel ||
+          NETWORK_QUALITY_PROFILES[peerTier].codecLabel,
+        videoKbps: inVideoKbps,
+        audioKbps: inAudioKbps,
+      };
+
+      const prevPeerQ = entry.streamQuality;
+      if (
+        !prevPeerQ ||
+        prevPeerQ.tier !== nextPeerQuality.tier ||
+        prevPeerQ.videoLabel !== nextPeerQuality.videoLabel ||
+        prevPeerQ.audioTier !== nextPeerQuality.audioTier
+      ) {
+        entry.streamQuality = nextPeerQuality;
+        anyPeerQualityChanged = true;
+      }
+    } catch {
+      // Ignore transient getStats errors during renegotiation
+    }
+  }
+
+  // Fallback to actual local track settings when solo in room
+  if (localOutHeight === 0 && session.localStream && session.videoEnabled) {
+    const activeVideoTrack = session.screenSharing
+      ? session.screenStream?.getVideoTracks?.()[0]
+      : session.localStream.getVideoTracks()[0];
+    const settings = activeVideoTrack?.getSettings?.();
+    if (settings?.height) {
+      localOutHeight = settings.height;
+      localOutFps = settings.frameRate || 0;
+    }
+  }
+
+  const localQuality = {
+    tier: profile.tier,
+    videoLabel:
+      localOutHeight > 0
+        ? formatMeasuredVideoLabel(localOutHeight, localOutFps, profile.tier)
+        : profile.videoLabel,
+    audioTier: profile.tier,
+    codecLabel: profile.tier === "high" ? localCodecLabel : profile.codecLabel,
+    videoKbps: localVideoKbps,
+    audioKbps: localAudioKbps,
+  };
+
+  return { localQuality, anyPeerQualityChanged };
+}
+
+export async function syncNetworkQuality(ms, isOffline = false) {
+  const profile = resolveNetworkProfile(ms, isOffline);
+  const statusChanged = session.networkStatus !== profile.status;
+  const tierChanged = session.qualityTier !== profile.tier;
+
+  session.networkMs = typeof ms === "number" ? ms : null;
+  session.networkStatus = profile.status;
+  session.qualityTier = profile.tier;
+
+  // 1. Match local camera track constraints & per-peer WebRTC senders to active quality tier
+  await applyLocalTrackQuality(profile);
+  for (const entry of session.peers.values()) {
+    if (tierChanged || entry.appliedQualityTier !== profile.tier) {
+      await applyPeerQualityParameters(entry, profile);
+    }
+  }
+
+  // 2. Measure real outbound & per-peer inbound WebRTC stream quality
+  const { localQuality, anyPeerQualityChanged } =
+    await measureIndividualChannelStats(profile);
+
+  const prevLocal = session.streamQuality;
+  const localQualityChanged =
+    !prevLocal ||
+    prevLocal.tier !== localQuality.tier ||
+    prevLocal.videoLabel !== localQuality.videoLabel ||
+    prevLocal.audioTier !== localQuality.audioTier ||
+    prevLocal.codecLabel !== localQuality.codecLabel;
+
+  session.streamQuality = localQuality;
+
+  // 3. Broadcast status & live stream quality over WebRTC DataChannels when changed
+  if (statusChanged || localQualityChanged) {
+    const payload = JSON.stringify({
+      type: "network-status",
+      status: profile.status,
+      ms: session.networkMs,
+      streamQuality: localQuality,
+    });
+
+    session.peers.forEach((entry) => {
+      if (entry.dataChannel && entry.dataChannel.readyState === "open") {
+        try {
+          entry.dataChannel.send(payload);
+        } catch {
+          // Ignore closed channel errors
+        }
+      }
+    });
+
+    if (statusChanged && session.roomId && session.myUid && !isOffline) {
+      updateDoc(doc(db, "rooms", session.roomId, "participants", session.myUid), {
+        networkStatus: profile.status,
+      }).catch(() => {});
+    }
+  }
+
+  if (statusChanged || localQualityChanged || anyPeerQualityChanged) {
+    notifyListeners();
+  }
+
+  return profile;
+}
+
 // Expose globally so both home.js and Babel/React room.js can use it seamlessly
 window.TFWebRTC = {
   MAX_ROOM_MEMBERS,
@@ -1111,6 +1724,9 @@ window.TFWebRTC = {
   startScreenShare,
   stopScreenShare,
   toggleScreenShare,
+  toggleHandRaise,
+  getNetworkLatencyMs,
+  syncNetworkQuality,
   sendRoomChatMessage,
   getSessionState,
   subscribe: subscribeWebRTC,

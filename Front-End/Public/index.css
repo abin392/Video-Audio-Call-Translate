@@ -1,3 +1,6 @@
+/* ==========================================================================
+   Theme Variables & Base Reset
+   ========================================================================== */
 :root {
   --bg-page: #0a0b0e;
   --bg-card: #121318;
@@ -58,14 +61,22 @@ body {
   justify-content: center;
 }
 
-/* Top Header */
+/* ==========================================================================
+   Sticky Top Header
+   ========================================================================== */
 .topbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 24px;
   width: 100%;
+  margin-bottom: 24px;
+  background-color: rgba(10, 11, 14, 0.88);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
 
 .brand-badge {
@@ -117,7 +128,9 @@ body {
   flex-shrink: 0;
 }
 
-/* Main Split Auth Card */
+/* ==========================================================================
+   Main Split Auth Card & Sliding Panels
+   ========================================================================== */
 .auth-card {
   position: relative;
   width: 100%;
@@ -134,7 +147,6 @@ body {
   min-height: 775px;
 }
 
-/* Form Panels (Desktop 50/50 Split) */
 .form-panel {
   position: absolute;
   top: 0;
@@ -145,8 +157,7 @@ body {
   flex-direction: column;
   justify-content: center;
   padding: 40px 44px;
-  transition: transform var(--slide-duration) var(--slide-ease),
-    opacity 0.4s ease;
+  transition: transform var(--slide-duration) var(--slide-ease), opacity 0.4s ease;
 }
 
 .sign-in-panel {
@@ -164,7 +175,6 @@ body {
   transform: translateX(28px);
 }
 
-/* Active Sign Up State (Slide Transition) */
 .auth-card.is-signup .sign-in-panel {
   opacity: 0;
   pointer-events: none;
@@ -212,7 +222,9 @@ body {
   line-height: 1.5;
 }
 
-/* Form Controls */
+/* ==========================================================================
+   Form Controls, Inputs & OTP
+   ========================================================================== */
 .auth-form {
   display: flex;
   flex-direction: column;
@@ -261,6 +273,10 @@ body {
   color: var(--accent);
 }
 
+.otp-meta.is-error {
+  color: #f87171;
+}
+
 .email-otp-notice {
   display: none;
   align-items: flex-start;
@@ -299,16 +315,17 @@ body {
   width: 100%;
   height: 46px;
   min-height: 46px;
+  min-width: 0;
+  flex: none;
   padding: 0 14px;
   background-color: var(--bg-input);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-control);
-  min-width: 0;
-  flex: none;
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
-.input-wrapper:focus-within {
+.input-wrapper:focus-within,
+.otp-input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(21, 195, 138, 0.14);
 }
@@ -337,7 +354,6 @@ body {
   color: var(--text-muted);
 }
 
-/* Password Eye Toggle */
 .toggle-password-btn {
   display: inline-flex;
   align-items: center;
@@ -360,10 +376,7 @@ body {
   height: 17px;
 }
 
-.toggle-password-btn .eye-closed {
-  display: none;
-}
-
+.toggle-password-btn .eye-closed,
 .toggle-password-btn.is-visible .eye-open {
   display: none;
 }
@@ -372,7 +385,6 @@ body {
   display: block;
 }
 
-/* Mobile + Send OTP Row */
 .mobile-row {
   display: flex;
   align-items: center;
@@ -433,11 +445,6 @@ body {
   border-color: #f87171;
 }
 
-.otp-meta.is-error {
-  color: #f87171;
-}
-
-/* 6-Digit OTP Inputs */
 .otp-grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -465,12 +472,9 @@ body {
   font-size: 18px;
 }
 
-.otp-input:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(21, 195, 138, 0.14);
-}
-
-/* Primary Action Button */
+/* ==========================================================================
+   Buttons & Social Auth
+   ========================================================================== */
 .btn-primary {
   display: inline-flex;
   align-items: center;
@@ -504,7 +508,6 @@ body {
   flex-shrink: 0;
 }
 
-/* Social / Continue Block */
 .social-block {
   margin-top: 20px;
 }
@@ -555,7 +558,6 @@ body {
   flex-shrink: 0;
 }
 
-/* Sign In Linked Profile Pill Button */
 .btn-social-linked {
   height: 56px;
   background-color: #16181f;
@@ -574,7 +576,6 @@ body {
   border-radius: 50%;
   overflow: hidden;
   border: 1.5px solid #2b303d;
-  display: block;
 }
 
 .linked-avatar {
@@ -600,6 +601,7 @@ body {
 }
 
 .linked-tf-logo {
+  display: block;
   object-fit: cover;
   margin-left: -4px;
 }
@@ -624,7 +626,9 @@ body {
   height: 11px;
 }
 
-/* Sliding Overlay Panel */
+/* ==========================================================================
+   Sliding Brand Overlay Panel
+   ========================================================================== */
 .overlay-container {
   position: absolute;
   top: 0;
@@ -640,8 +644,7 @@ body {
     linear-gradient(155deg, #1b2220 0%, #191b20 55%, #17191f 100%);
   border-left: 1px solid var(--border-card);
   transform: translateX(100%);
-  transition: transform var(--slide-duration) var(--slide-ease),
-    border-color 0.3s ease;
+  transition: transform var(--slide-duration) var(--slide-ease), border-color 0.3s ease;
 }
 
 .auth-card.is-signup .overlay-container {
@@ -650,7 +653,6 @@ body {
   border-right: 1px solid var(--border-card);
 }
 
-/* Overlay Top Pills */
 .overlay-top {
   display: flex;
   align-items: center;
@@ -658,33 +660,31 @@ body {
   gap: 10px;
 }
 
-.telemetry-pill {
+.telemetry-pill,
+.live-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  background-color: rgba(11, 13, 17, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  color: #e2e6ef;
-  font-family: "JetBrains Mono", monospace;
   font-size: 11.5px;
-  font-weight: 500;
   padding: 6px 13px;
   border-radius: var(--radius-pill);
   white-space: nowrap;
 }
 
+.telemetry-pill {
+  gap: 8px;
+  background-color: rgba(11, 13, 17, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: #e2e6ef;
+  font-family: "JetBrains Mono", monospace;
+  font-weight: 500;
+}
+
 .live-pill {
-  display: inline-flex;
-  align-items: center;
   gap: 7px;
   background-color: var(--live-red-bg);
   border: 1px solid var(--live-red-border);
   color: #f8a3a3;
-  font-size: 11.5px;
   font-weight: 600;
-  padding: 6px 13px;
-  border-radius: var(--radius-pill);
-  white-space: nowrap;
 }
 
 .live-dot {
@@ -695,7 +695,6 @@ body {
   box-shadow: 0 0 8px rgba(240, 82, 82, 0.75);
 }
 
-/* Overlay Sliding Text Track */
 .overlay-viewport {
   overflow: hidden;
   width: 100%;
@@ -748,7 +747,6 @@ body {
   margin-bottom: 26px;
 }
 
-/* Overlay Toggle Buttons */
 .btn-overlay-primary,
 .btn-overlay-dark {
   display: inline-flex;
@@ -798,7 +796,6 @@ body {
   color: var(--accent);
 }
 
-/* Overlay Footer */
 .overlay-footer {
   display: flex;
   align-items: center;
@@ -820,8 +817,11 @@ body {
   font-weight: 600;
 }
 
-/* Auth SVG Loading Popup */
-.auth-loader-overlay {
+/* ==========================================================================
+   Shared Modals (Auth Loader & Forgot Password)
+   ========================================================================== */
+.auth-loader-overlay,
+.reset-modal-overlay {
   position: fixed;
   inset: 0;
   display: flex;
@@ -834,34 +834,81 @@ body {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+}
+
+.auth-loader-overlay {
   transition: opacity 0.24s ease, visibility 0.24s ease;
   z-index: 200;
 }
 
-.auth-loader-overlay.is-visible {
+.reset-modal-overlay {
+  transition: opacity 0.22s ease, visibility 0.22s ease;
+  z-index: 190;
+}
+
+.auth-loader-overlay.is-visible,
+.reset-modal-overlay.is-visible {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
 }
 
-.auth-loader-card {
+.auth-loader-card,
+.reset-modal-card {
   width: 100%;
-  max-width: 350px;
-  background: radial-gradient(circle at 50% 0%, rgba(21, 195, 138, 0.14), transparent 62%),
-    #12141b;
   border: 1px solid #262a36;
   border-radius: 20px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.auth-loader-card {
+  max-width: 350px;
+  background: radial-gradient(circle at 50% 0%, rgba(21, 195, 138, 0.14), transparent 62%), #12141b;
   padding: 28px 24px 24px;
   text-align: center;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
   transform: translateY(10px) scale(0.96);
   transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.auth-loader-overlay.is-visible .auth-loader-card {
+.reset-modal-card {
+  position: relative;
+  max-width: 410px;
+  background: radial-gradient(circle at 50% 0%, rgba(21, 195, 138, 0.12), transparent 58%), #12141b;
+  padding: 28px 24px 22px;
+  transform: translateY(10px) scale(0.97);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.auth-loader-overlay.is-visible .auth-loader-card,
+.reset-modal-overlay.is-visible .reset-modal-card {
   transform: translateY(0) scale(1);
 }
 
+.auth-loader-pill,
+.reset-modal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.auth-loader-pill {
+  padding: 4px 11px;
+  margin-bottom: 12px;
+}
+
+.reset-modal-pill {
+  padding: 4px 10px;
+  margin-left: 10px;
+  vertical-align: middle;
+}
+
+/* Auth SVG Loading Visuals */
 .auth-loader-visual {
   width: 104px;
   height: 104px;
@@ -875,14 +922,8 @@ body {
   display: none;
 }
 
-.auth-loader-overlay[data-mode="signin"]:not(.is-success) .auth-loader-svg-signin {
-  display: block;
-}
-
-.auth-loader-overlay[data-mode="signup"]:not(.is-success) .auth-loader-svg-signup {
-  display: block;
-}
-
+.auth-loader-overlay[data-mode="signin"]:not(.is-success) .auth-loader-svg-signin,
+.auth-loader-overlay[data-mode="signup"]:not(.is-success) .auth-loader-svg-signup,
 .auth-loader-overlay.is-success .auth-loader-svg-success {
   display: block;
 }
@@ -939,20 +980,6 @@ body {
   animation: authLoaderStroke 0.35s ease 0.22s forwards;
 }
 
-.auth-loader-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 11px;
-  margin-bottom: 12px;
-  border-radius: var(--radius-pill);
-  background-color: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 600;
-}
-
 .auth-loader-title {
   font-size: 19px;
   font-weight: 700;
@@ -993,93 +1020,7 @@ body {
   transition: width 0.3s ease;
 }
 
-@keyframes authLoaderSpin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes authLoaderSpinReverse {
-  from {
-    transform: rotate(360deg);
-  }
-  to {
-    transform: rotate(0deg);
-  }
-}
-
-@keyframes authLoaderPulse {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 0.92;
-  }
-  50% {
-    transform: scale(1.06);
-    opacity: 1;
-  }
-}
-
-@keyframes authLoaderStroke {
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
-@keyframes authLoaderBar {
-  0% {
-    transform: translateX(-110%);
-  }
-  100% {
-    transform: translateX(260%);
-  }
-}
-
-/* Secure Forgot Password Modal */
-.reset-modal-overlay {
-  position: fixed;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background-color: rgba(7, 8, 12, 0.78);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transition: opacity 0.22s ease, visibility 0.22s ease;
-  z-index: 190;
-}
-
-.reset-modal-overlay.is-visible {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-}
-
-.reset-modal-card {
-  position: relative;
-  width: 100%;
-  max-width: 410px;
-  background: radial-gradient(circle at 50% 0%, rgba(21, 195, 138, 0.12), transparent 58%),
-    #12141b;
-  border: 1px solid #262a36;
-  border-radius: 20px;
-  padding: 28px 24px 22px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
-  transform: translateY(10px) scale(0.97);
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.reset-modal-overlay.is-visible .reset-modal-card {
-  transform: translateY(0) scale(1);
-}
-
+/* Forgot Password Modal Details */
 .reset-modal-close {
   position: absolute;
   top: 14px;
@@ -1124,21 +1065,6 @@ body {
 .reset-modal-icon svg {
   width: 22px;
   height: 22px;
-}
-
-.reset-modal-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 10px;
-  margin-left: 10px;
-  vertical-align: middle;
-  border-radius: var(--radius-pill);
-  background-color: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 600;
 }
 
 .reset-modal-title {
@@ -1234,17 +1160,9 @@ body {
   color: var(--text-primary);
 }
 
-@media (max-width: 480px) {
-  .reset-modal-card {
-    padding: 24px 18px 18px;
-  }
-
-  .reset-modal-title {
-    font-size: 20px;
-  }
-}
-
-/* Toast Notification */
+/* ==========================================================================
+   Toast Notification
+   ========================================================================== */
 .toast {
   position: fixed;
   bottom: 24px;
@@ -1271,7 +1189,54 @@ body {
   transform: translate(-50%, 0);
 }
 
-/* Mobile Slide Animations */
+/* ==========================================================================
+   Animations
+   ========================================================================== */
+@keyframes authLoaderSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes authLoaderSpinReverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes authLoaderPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+
+@keyframes authLoaderStroke {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes authLoaderBar {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
 @keyframes mobileSlideIn {
   from {
     opacity: 0;
@@ -1283,7 +1248,9 @@ body {
   }
 }
 
-/* Responsive Tablet & Mobile */
+/* ==========================================================================
+   Responsive Breakpoints
+   ========================================================================== */
 @media (max-width: 860px) {
   .page-wrapper {
     justify-content: flex-start;
@@ -1320,17 +1287,14 @@ body {
     display: none;
   }
 
-  .auth-card.is-signup .sign-up-panel {
-    display: flex;
-    animation: mobileSlideIn 0.35s var(--slide-ease);
-  }
-
+  .auth-card.is-signup .sign-up-panel,
   .auth-card:not(.is-signup) .sign-in-panel {
     display: flex;
     animation: mobileSlideIn 0.35s var(--slide-ease);
   }
 
-  .overlay-container {
+  .overlay-container,
+  .auth-card.is-signup .overlay-container {
     position: relative;
     left: auto;
     width: 100%;
@@ -1341,12 +1305,6 @@ body {
     border-top: 1px solid var(--border-card);
     padding: 24px 22px;
     gap: 20px;
-  }
-
-  .auth-card.is-signup .overlay-container {
-    transform: none;
-    border-right: none;
-    border-top: 1px solid var(--border-card);
   }
 
   .overlay-logo {
@@ -1408,22 +1366,12 @@ body {
     font-size: 10.5px;
     padding: 5px 10px;
   }
-}
-/* Sticky Navbar */
-html,
-body {
-  overflow-x: clip;
-}
 
-.navbar,
-.top-bar,
-.topbar,
-.page-header,
-body > header {
-  position: sticky;
-  top: 0;
-  z-index: 50;
-  background-color: rgba(10, 11, 14, 0.88);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  .reset-modal-card {
+    padding: 24px 18px 18px;
+  }
+
+  .reset-modal-title {
+    font-size: 20px;
+  }
 }

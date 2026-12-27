@@ -8,6 +8,14 @@ const TRANSLATIONS = {
     chat: "Chat",
     people: "People",
     lowLatency: "Low latency",
+    moderateLatency: "Moderate latency",
+    highLatency: "High latency",
+    offlineLatency: "Offline",
+    audioHigh: "Audio High",
+    audioMedium: "Audio Medium",
+    audioLow: "Audio Low",
+    slowNetwork: "Slow network",
+    networkOffline: "Offline",
     fullScreen: "Full screen",
     exitFullScreen: "Exit full screen",
     messageToRoom: "Message to room",
@@ -36,6 +44,14 @@ const TRANSLATIONS = {
     chat: "அரட்டை",
     people: "பங்கேற்பாளர்கள்",
     lowLatency: "குறைந்த தாமதம்",
+    moderateLatency: "மிதமான தாமதம்",
+    highLatency: "அதிக தாமதம்",
+    offlineLatency: "இணையம் துண்டிக்கப்பட்டது",
+    audioHigh: "ஒலி: அதிகம்",
+    audioMedium: "ஒலி: மிதமானது",
+    audioLow: "ஒலி: குறைவு",
+    slowNetwork: "மெதுவான இணையம்",
+    networkOffline: "ஆஃப்லைன்",
     fullScreen: "முழுத் திரை",
     exitFullScreen: "முழுத் திரையை மூடு",
     messageToRoom: "அறைக்கு செய்தி",
@@ -401,6 +417,11 @@ function RoomApp() {
   
   const [activeSpeakerId, setActiveSpeakerId] = useState("local");
   const [isFullScreen, setIsFullScreen] = useState(false);
+  const [networkLatency, setNetworkLatency] = useState({
+    ms: null,
+    source: "measuring",
+  });
+  const hostTileRef = useRef(null);
 
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(true);
@@ -422,6 +443,7 @@ function RoomApp() {
         setMicOn(nextState.audioEnabled);
         setCamOn(voiceRoom ? false : nextState.videoEnabled);
         setScreenShareOn(Boolean(nextState.screenSharing));
+        setHandRaised(Boolean(nextState.handRaised));
         if (Array.isArray(nextState.chatMessages)) {
           setMessages(nextState.chatMessages);
         }
@@ -445,6 +467,7 @@ function RoomApp() {
       }
       setMessages(window.TFWebRTC?.getSessionState().chatMessages || []);
       setScreenShareOn(Boolean(window.TFWebRTC?.getSessionState().screenSharing));
+      setHandRaised(Boolean(window.TFWebRTC?.getSessionState().handRaised));
       setDraftMessage("");
       setIsOpen(true);
       window.scrollTo({ top: 0, behavior: "instant" });
@@ -515,6 +538,51 @@ function RoomApp() {
     }
   }, [messages, activeTab]);
 
+  // Poll live WebRTC channel / network RTT every 2.5 seconds while inside a room
+  useEffect(() => {
+    if (!isOpen) {
+      setNetworkLatency({ ms: null, source: "measuring" });
+      return undefined;
+    }
+
+    let cancelled = false;
+
+    const measureLatency = async () => {
+      if (!window.TFWebRTC?.getNetworkLatencyMs) return;
+      try {
+        const result = await window.TFWebRTC.getNetworkLatencyMs();
+        if (!cancelled && result) {
+          setNetworkLatency(result);
+          window.TFWebRTC.syncNetworkQuality?.(
+            result.ms,
+            result.source === "offline"
+          );
+        }
+      } catch {
+        // Ignore transient measurement errors
+      }
+    };
+
+    const handleOffline = () => {
+      if (!cancelled) {
+        setNetworkLatency({ ms: null, source: "offline" });
+        window.TFWebRTC?.syncNetworkQuality?.(null, true);
+      }
+    };
+
+    measureLatency();
+    const intervalId = setInterval(measureLatency, 2500);
+    window.addEventListener("online", measureLatency);
+    window.addEventListener("offline", handleOffline);
+
+    return () => {
+      cancelled = true;
+      clearInterval(intervalId);
+      window.removeEventListener("online", measureLatency);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [isOpen]);
+
   const { speakingIds, lastSpokeAt } = useLiveSpeakers(isOpen, rtcState, micOn);
 
   if (!isOpen) return null;
@@ -565,6 +633,7 @@ function RoomApp() {
     camEnabled: effectiveCamOn,
     screenSharing: isLocalScreenSharing,
     hand: handRaised,
+    streamQuality: rtcState.streamQuality || null,
     stream:
       isLocalScreenSharing && rtcState.screenStream
         ? rtcState.screenStream
@@ -586,7 +655,9 @@ function RoomApp() {
       micState: peer.audioEnabled ? "active" : "muted",
       camEnabled: isVoiceOnly ? false : peer.videoEnabled,
       screenSharing: Boolean(peer.screenSharing),
-      hand: false,
+      hand: Boolean(peer.handRaised),
+      networkStatus: peer.networkStatus || "good",
+      streamQuality: peer.streamQuality || null,
       stream: peer.stream || null,
     };
   });
@@ -616,13 +687,15 @@ function RoomApp() {
       ? "grid-count-1"
       : gridCount === 2
         ? "grid-count-2"
-        : gridCount <= 4
-          ? "grid-count-4"
-          : gridCount <= 6
-            ? "grid-count-6"
-            : gridCount <= 9
-              ? "grid-count-9"
-              : "grid-count-16";
+        : gridCount === 3
+          ? "grid-count-3"
+          : gridCount <= 4
+            ? "grid-count-4"
+            : gridCount <= 6
+              ? "grid-count-6"
+              : gridCount <= 9
+                ? "grid-count-9"
+                : "grid-count-16";
 
   const handleSendMessage = (event) => {
     event.preventDefault();
@@ -660,13 +733,62 @@ function RoomApp() {
     setDraftMessage("");
   };
 
+  const latencyMs = networkLatency.ms;
+  const isOffline = networkLatency.source === "offline";
+  const latencyToneClass = isOffline
+    ? "is-poor"
+    : latencyMs === null
+      ? ""
+      : latencyMs <= 20
+        ? "is-good"
+        : latencyMs <= 100
+          ? "is-medium"
+          : "is-poor";
+
+  const latencyDisplay = isOffline
+    ? t.offlineLatency
+    : latencyMs === null
+      ? "-- ms"
+      : `${latencyMs} ms`;
+
+  const latencyStatusLabel = isOffline
+    ? t.highLatency
+    : latencyMs === null || latencyMs <= 20
+      ? t.lowLatency
+      : latencyMs <= 100
+        ? t.moderateLatency
+        : t.highLatency;
+
+  const liveLocalStream = rtcState.streamQuality || null;
+  const fallbackQuality =
+    isOffline || (latencyMs !== null && latencyMs > 100)
+      ? { video: "360p", codec: "Opus 16kHz" }
+      : latencyMs !== null && latencyMs > 20
+        ? { video: "460p", codec: "Opus 32kHz" }
+        : { video: "1080p60", codec: "Opus 48kHz" };
+
+  const qualityProfile = liveLocalStream
+    ? {
+        video: liveLocalStream.videoLabel || fallbackQuality.video,
+        codec: liveLocalStream.codecLabel || fallbackQuality.codec,
+      }
+    : fallbackQuality;
+
   const handleToggleFullScreen = async () => {
     const fsElement =
       document.fullscreenElement || document.webkitFullscreenElement;
 
     try {
       if (!fsElement) {
-        const target = document.documentElement;
+        const target = !isLocalHost
+          ? hostTileRef.current
+          : document.documentElement;
+
+        if (!target) {
+          triggerGlobalToast("Host screen is not available right now.");
+          return;
+        }
+
         if (target.requestFullscreen) {
           await target.requestFullscreen();
         } else if (target.webkitRequestFullscreen) {
@@ -816,9 +938,30 @@ function RoomApp() {
               return (
                 <article
                   key={person.id}
+                  ref={person.isHost ? hostTileRef : null}
                   className={`room-video-tile ${isLiveSpeaking ? "is-speaking is-live-speaking" : ""} ${person.screenSharing ? "is-screen-sharing" : ""}`}
                   onClick={() => setActiveSpeakerId(person.id)}
                 >
+                  {person.isHost && !isLocalHost && isFullScreen && (
+                    <button
+                      type="button"
+                      className="room-host-fs-exit-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleFullScreen();
+                      }}
+                      title={t.exitFullScreen}
+                      aria-label={t.exitFullScreen}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+                        <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+                        <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+                        <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
+                      </svg>
+                      <span>{t.exitFullScreen}</span>
+                    </button>
+                  )}
                   <div className={`room-tile-backdrop ${person.bgClass}`}>
                     {person.stream && (
                       <VideoStream
@@ -840,6 +983,25 @@ function RoomApp() {
                   {!person.camEnabled && !person.screenSharing && (
                     <span className="room-cam-off-tag">{t.cameraOff}</span>
                   )}
+
+                  {!person.isLocal &&
+                    (person.networkStatus === "slow" ||
+                      person.networkStatus === "offline") && (
+                      <span
+                        className={`room-net-tag ${
+                          person.networkStatus === "offline"
+                            ? "is-offline"
+                            : "is-slow"
+                        } ${!person.camEnabled && !person.screenSharing ? "is-below-cam-tag" : ""}`}
+                      >
+                        <span className="room-net-tag-dot" aria-hidden="true"></span>
+                        <span>
+                          {person.networkStatus === "offline"
+                            ? t.networkOffline
+                            : t.slowNetwork}
+                        </span>
+                      </span>
+                    )}
 
                   {person.screenSharing && (
                     <span className="room-screen-banner">
@@ -891,11 +1053,15 @@ function RoomApp() {
           {/* Telemetry Footer */}
           <div className="room-telemetry-bar">
             <div className="room-telemetry-left">
-              <span className="room-dot-green"></span>
-              <span className="room-latency-strong">18 ms</span>
-              <span className="room-telemetry-muted">{t.lowLatency}</span>
+              <span className={`room-dot-green room-latency-dot ${latencyToneClass}`}></span>
+              <span className={`room-latency-strong ${latencyToneClass}`}>
+                {latencyDisplay}
+              </span>
+              <span className="room-telemetry-muted">{latencyStatusLabel}</span>
               <span className="room-telemetry-mono">
-                Opus 48kHz &middot; {roomInfo.mode === "voice" ? "Voice HD" : "1080p60"}
+                {isVoiceOnly
+                  ? `${qualityProfile.codec} · Voice HD`
+                  : `${qualityProfile.codec} · ${qualityProfile.video}`}
               </span>
             </div>
 
@@ -1154,9 +1320,12 @@ function RoomApp() {
           <button
             type="button"
             className={`room-ctrl-btn ${handRaised ? "is-amber" : ""}`}
-            onClick={() => {
-              setHandRaised((prev) => !prev);
-              triggerGlobalToast(handRaised ? "Hand lowered" : "Hand raised");
+            onClick={async () => {
+              const nextHand = window.TFWebRTC?.getSessionState().connected
+                ? await window.TFWebRTC.toggleHandRaise()
+                : !handRaised;
+              setHandRaised(nextHand);
+              triggerGlobalToast(nextHand ? "Hand raised" : "Hand lowered");
             }}
             title="Raise hand"
             aria-label="Raise hand"
