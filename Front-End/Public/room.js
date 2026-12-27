@@ -131,6 +131,7 @@ function getInitialsFromName(name) {
 function VideoStream({
   stream,
   muted = false,
+  duckAudio = false,
   hiddenVideo = false,
   fit = "cover",
   className = "",
@@ -143,8 +144,16 @@ function VideoStream({
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
+    el.muted = Boolean(muted);
     el.play?.().catch(() => {});
   }, [stream, hiddenVideo]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.muted = Boolean(muted);
+    el.volume = muted ? 0 : duckAudio ? 0.15 : 1;
+  }, [muted, duckAudio, stream]);
 
   return (
     <video
@@ -417,6 +426,10 @@ function RoomApp() {
   
   const [activeSpeakerId, setActiveSpeakerId] = useState("local");
   const [isFullScreen, setIsFullScreen] = useState(false);
+  const [langSelectEnabled, setLangSelectEnabled] = useState(false);
+  const [liveCaption, setLiveCaption] = useState(null);
+  const [isTtsSpeaking, setIsTtsSpeaking] = useState(false);
+  const captionTimerRef = useRef(null);
   const [networkLatency, setNetworkLatency] = useState({
     ms: null,
     source: "measuring",
@@ -583,6 +596,189 @@ function RoomApp() {
     };
   }, [isOpen]);
 
+  // Track active TTS playback to softly duck original remote audio
+  useEffect(() => {
+    const onTtsState = (ev) => setIsTtsSpeaking(Boolean(ev.detail?.speaking));
+    window.addEventListener("tf-tts-speaking", onTtsState);
+    return () => window.removeEventListener("tf-tts-speaking", onTtsState);
+  }, []);
+
+  // Sync local language toggle & selected language over WebRTC DataChannel + Firestore
+  useEffect(() => {
+    if (!isOpen) {
+      window.TFAITranslator?.cancelSpeech();
+      setLiveCaption(null);
+      return;
+    }
+    window.TFWebRTC?.setTranslationPreference?.(langSelectEnabled, lang);
+    if (!langSelectEnabled) {
+      window.TFAITranslator?.cancelSpeech();
+      setLiveCaption(null);
+    } else if (window.TFAITranslator && !window.TFAITranslator.hasValidCredentials()) {
+      triggerGlobalToast("Add Whisper / OPUS-MT API keys in ai-config.js to enable AI translation.");
+    }
+  }, [isOpen, langSelectEnabled, lang, rtcState.connected]);
+
+  // Capture local speech -> Whisper STT -> OPUS-MT translate -> broadcast on WebRTC channel
+  useEffect(() => {
+    if (
+      !isOpen ||
+      !langSelectEnabled ||
+      !micOn ||
+      !rtcState.connected ||
+      !rtcState.localStream ||
+      !window.TFAITranslator?.hasValidCredentials()
+    ) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    let processing = false;
+
+    const pipeline = window.TFAITranslator.createVoiceCapturePipeline({
+      stream: rtcState.localStream,
+      onSpeechBlob: async (audioBlob) => {
+        if (cancelled || processing) return;
+        processing = true;
+
+        try {
+          // 1. Determine target language(s) needed by connected room peers
+          const currentPeers = window.TFWebRTC?.getSessionState()?.peers || [];
+          const neededTargetLangs = new Set();
+          currentPeers.forEach((peer) => {
+            if (peer.translationEnabled && peer.preferredLang && peer.preferredLang !== lang) {
+              neededTargetLangs.add(peer.preferredLang);
+            }
+          });
+          if (neededTargetLangs.size === 0 && currentPeers.length > 0) {
+            neededTargetLangs.add(lang === "ta" ? "en" : "ta");
+          }
+
+          const translations = {};
+          let sourceText = "";
+
+          // 2. Fast-path: When speaking Tamil to English listeners, translate audio directly via Whisper Large V3
+          if (lang === "ta" && neededTargetLangs.has("en")) {
+            const directEn =
+              await window.TFAITranslator.translateAudioToEnglishWithWhisper?.(
+                audioBlob
+              );
+            if (directEn && !cancelled) {
+              translations.en = directEn;
+              sourceText = directEn;
+              console.info("[TF-AI] Whisper Direct (ta -> en):", directEn);
+            }
+          }
+
+          // 3. Standard Whisper STT -> OPUS-MT / Groq translation for remaining target languages
+          if (!sourceText) {
+            sourceText = await window.TFAITranslator.transcribeWithWhisper(
+              audioBlob,
+              lang
+            );
+            if (!sourceText || cancelled) return;
+            console.info(`[TF-AI] Whisper (${lang}):`, sourceText);
+          }
+
+          for (const targetLang of neededTargetLangs) {
+            if (translations[targetLang]) continue;
+            try {
+              const translated = await window.TFAITranslator.translateWithOpusMT(
+                sourceText,
+                lang,
+                targetLang
+              );
+              if (translated) {
+                translations[targetLang] = translated;
+                console.info(`[TF-AI] Translated (${lang} -> ${targetLang}):`, translated);
+              }
+            } catch (trErr) {
+              console.error("[TF-AI] Translation error:", trErr);
+            }
+          }
+
+          let senderName = "Member";
+          try {
+            const p = JSON.parse(localStorage.getItem("tfUserProfile") || "null");
+            senderName = p?.username || p?.email || "Member";
+          } catch {
+            senderName = "Member";
+          }
+
+          // 4. Send over WebRTC DataChannel to room members
+          const sentCount = window.TFWebRTC?.broadcastTranslatedSpeech?.({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            senderName,
+            sourceLang: lang,
+            sourceText,
+            translations,
+          });
+          console.info(`[TF-AI] Broadcast translated speech to ${sentCount || 0} peer(s).`);
+        } catch (err) {
+          console.error("[TF-AI] Whisper speech-to-text error:", err);
+          if (String(err?.message || "").includes("401")) {
+            triggerGlobalToast("AI API key expired or invalid. Update ai-config.js.");
+          }
+        } finally {
+          processing = false;
+        }
+      },
+    });
+
+    return () => {
+      cancelled = true;
+      pipeline?.stop();
+    };
+  }, [isOpen, langSelectEnabled, micOn, lang, rtcState.connected, rtcState.localStream]);
+
+  // Receive translated speech over WebRTC DataChannel & speak via Web Speech API
+  useEffect(() => {
+    if (!isOpen) return undefined;
+
+    const handleIncomingSpeech = async (event) => {
+      const payload = event.detail;
+      if (!payload || !langSelectEnabled) return;
+
+      const myLang = lang === "ta" ? "ta" : "en";
+      if (payload.sourceLang === myLang) return;
+
+      let spokenText = payload.translations?.[myLang] || "";
+
+      if (!spokenText && payload.sourceText && window.TFAITranslator?.hasValidCredentials()) {
+        try {
+          spokenText = await window.TFAITranslator.translateWithOpusMT(
+            payload.sourceText,
+            payload.sourceLang || (myLang === "ta" ? "en" : "ta"),
+            myLang
+          );
+        } catch (err) {
+          console.error("[TF-AI] Receiver translation fallback error:", err);
+        }
+      }
+
+      if (!spokenText) return;
+
+      console.info(`[TF-AI] Speaking (${myLang}):`, spokenText);
+      window.TFAITranslator?.speakTranslatedText(spokenText, myLang);
+
+      setLiveCaption({
+        senderName: payload.senderName || "Member",
+        text: spokenText,
+        lang: myLang,
+      });
+      clearTimeout(captionTimerRef.current);
+      captionTimerRef.current = setTimeout(() => {
+        setLiveCaption(null);
+      }, 6500);
+    };
+
+    window.addEventListener("tf-translated-speech", handleIncomingSpeech);
+    return () => {
+      window.removeEventListener("tf-translated-speech", handleIncomingSpeech);
+      clearTimeout(captionTimerRef.current);
+    };
+  }, [isOpen, langSelectEnabled, lang]);
+
   const { speakingIds, lastSpokeAt } = useLiveSpeakers(isOpen, rtcState, micOn);
 
   if (!isOpen) return null;
@@ -658,6 +854,8 @@ function RoomApp() {
       hand: Boolean(peer.handRaised),
       networkStatus: peer.networkStatus || "good",
       streamQuality: peer.streamQuality || null,
+      translationEnabled: Boolean(peer.translationEnabled),
+      preferredLang: peer.preferredLang || "en",
       stream: peer.stream || null,
     };
   });
@@ -866,26 +1064,69 @@ function RoomApp() {
 
         <div className="room-topbar-right">
           {/* English / தமிழ் Language Toggle */}
-          <div className="room-lang-switch" role="group" aria-label="Language switch">
-            <svg className="room-lang-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="m5 8 6 6" />
-              <path d="m4 14 6-6 2-3" />
-              <path d="M2 5h12" />
-              <path d="M7 2h1" />
-              <path d="m22 22-5-10-5 10" />
-              <path d="M14 18h6" />
-            </svg>
+          <div className={`room-lang-switch ${langSelectEnabled ? "is-unlocked" : "is-locked"}`}>
             <button
               type="button"
+              role="switch"
+              aria-checked={langSelectEnabled}
+              className={`room-lang-toggle-btn ${langSelectEnabled ? "is-on" : ""}`}
+              onClick={() => {
+                setLangSelectEnabled((prev) => {
+                  const next = !prev;
+                  if (next) window.TFAITranslator?.unlockSpeech?.();
+                  return next;
+                });
+              }}
+              title={langSelectEnabled ? "Turn off language selection" : "Turn on language selection"}
+              aria-label={langSelectEnabled ? "Turn off language selection" : "Turn on language selection"}
+            >
+              <svg
+                className="room-lang-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m5 8 6 6" />
+                <path d="m4 14 6-6 2-3" />
+                <path d="M2 5h12" />
+                <path d="M7 2h1" />
+                <path d="m22 22-5-10-5 10" />
+                <path d="M14 18h6" />
+              </svg>
+              <span className="room-lang-toggle-track" aria-hidden="true">
+                <span className="room-lang-toggle-thumb"></span>
+              </span>
+            </button>
+
+            <span className="room-lang-divider" aria-hidden="true"></span>
+
+            <button
+              type="button"
+              disabled={!langSelectEnabled}
+              aria-disabled={!langSelectEnabled}
               className={`room-lang-btn ${lang === "en" ? "is-active" : ""}`}
-              onClick={() => setLang("en")}
+              onClick={() => {
+                if (!langSelectEnabled) return;
+                window.TFAITranslator?.unlockSpeech?.();
+                setLang("en");
+              }}
             >
               English
             </button>
             <button
               type="button"
+              disabled={!langSelectEnabled}
+              aria-disabled={!langSelectEnabled}
               className={`room-lang-btn ${lang === "ta" ? "is-active" : ""}`}
-              onClick={() => setLang("ta")}
+              onClick={() => {
+                if (!langSelectEnabled) return;
+                window.TFAITranslator?.unlockSpeech?.();
+                setLang("ta");
+              }}
             >
               தமிழ்
             </button>
@@ -935,6 +1176,12 @@ function RoomApp() {
               const hasVisibleVideo = Boolean(
                 person.screenSharing || person.camEnabled
               );
+              const muteRawForTranslation = Boolean(
+                !person.isLocal &&
+                  langSelectEnabled &&
+                  person.translationEnabled &&
+                  person.preferredLang !== lang
+              );
               return (
                 <article
                   key={person.id}
@@ -966,7 +1213,13 @@ function RoomApp() {
                     {person.stream && (
                       <VideoStream
                         stream={person.stream}
-                        muted={person.isLocal}
+                        muted={person.isLocal || muteRawForTranslation}
+                        duckAudio={
+                          !person.isLocal &&
+                          !muteRawForTranslation &&
+                          langSelectEnabled &&
+                          isTtsSpeaking
+                        }
                         hiddenVideo={!hasVisibleVideo}
                         fit={person.screenSharing ? "contain" : "cover"}
                       />
@@ -1051,6 +1304,16 @@ function RoomApp() {
           </div>
 
           {/* Telemetry Footer */}
+          {liveCaption && langSelectEnabled && (
+            <div className="room-translation-caption" role="status" aria-live="polite">
+              <span className="room-translation-badge">
+                {liveCaption.lang === "ta" ? "தமிழ் AI" : "English AI"}
+              </span>
+              <span className="room-translation-speaker">{liveCaption.senderName}:</span>
+              <span className="room-translation-text">{liveCaption.text}</span>
+            </div>
+          )}
+
           <div className="room-telemetry-bar">
             <div className="room-telemetry-left">
               <span className={`room-dot-green room-latency-dot ${latencyToneClass}`}></span>

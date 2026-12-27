@@ -152,6 +152,8 @@ const session = {
   networkStatus: "good",
   networkMs: null,
   qualityTier: "high",
+  translationEnabled: false,
+  preferredLang: "en",
   appliedLocalVideoTier: null,
   streamQuality: {
     tier: "high",
@@ -199,6 +201,8 @@ export function getSessionState() {
     networkMs: session.networkMs,
     qualityTier: session.qualityTier,
     streamQuality: session.streamQuality,
+    translationEnabled: session.translationEnabled,
+    preferredLang: session.preferredLang,
     audioEnabled: session.audioEnabled,
     videoEnabled: session.videoEnabled,
     allowMemberChat: session.roomData?.allowMemberChat !== false,
@@ -222,6 +226,8 @@ export function getSessionState() {
         networkMs:
           typeof entry.info?.networkMs === "number" ? entry.info.networkMs : null,
         streamQuality: entry.streamQuality || entry.info?.streamQuality || null,
+        translationEnabled: Boolean(entry.info?.translationEnabled),
+        preferredLang: entry.info?.preferredLang || "en",
         stream: entry.stream || null,
         connectionState: connState,
       };
@@ -264,7 +270,7 @@ function closePeer(remoteUid) {
 function setupPeerDataChannel(remoteUid, entry, channel) {
   entry.dataChannel = channel;
 
-  channel.onopen = () => {
+  const syncOnChannelOpen = () => {
     const isLocalHost = Boolean(
       session.myUid && session.roomData?.hostUid === session.myUid
     );
@@ -277,7 +283,20 @@ function setupPeerDataChannel(remoteUid, entry, channel) {
         // Ignore transient channel errors
       }
     }
+    try {
+      channel.send(
+        JSON.stringify({
+          type: "lang-pref",
+          enabled: session.translationEnabled,
+          lang: session.preferredLang,
+        })
+      );
+    } catch {
+      // Ignore transient open errors
+    }
   };
+
+  channel.onopen = syncOnChannelOpen;
 
   channel.onmessage = (event) => {
     try {
@@ -321,6 +340,31 @@ function setupPeerDataChannel(remoteUid, entry, channel) {
         return;
       }
 
+      if (data.type === "lang-pref") {
+        const peerEntry = session.peers.get(remoteUid);
+        if (peerEntry) {
+          peerEntry.info = {
+            ...(peerEntry.info || {}),
+            translationEnabled: Boolean(data.enabled),
+            preferredLang: data.lang === "ta" ? "ta" : "en",
+          };
+          notifyListeners();
+        }
+        return;
+      }
+
+      if (data.type === "translated-speech" && data.payload) {
+        window.dispatchEvent(
+          new CustomEvent("tf-translated-speech", {
+            detail: {
+              ...data.payload,
+              fromUid: remoteUid,
+            },
+          })
+        );
+        return;
+      }
+
       if (data.type === "chat" && data.message) {
         if (!allowMemberChat && !senderIsHost) return;
         const alreadyExists = session.chatMessages.some(
@@ -346,6 +390,10 @@ function setupPeerDataChannel(remoteUid, entry, channel) {
       // Ignore malformed payloads
     }
   };
+
+  if (channel.readyState === "open") {
+    syncOnChannelOpen();
+  }
 }
 
 function getOrCreatePeer(remoteUid, remoteInfo) {
@@ -722,19 +770,6 @@ export async function leaveSecureRoom() {
     session.screenStream = null;
   }
   session.screenSharing = false;
-  session.handRaised = false;
-  session.networkStatus = "good";
-  session.networkMs = null;
-  session.qualityTier = "high";
-  session.appliedLocalVideoTier = null;
-  session.streamQuality = {
-    tier: "high",
-    videoLabel: "1080p60",
-    audioTier: "high",
-    codecLabel: "Opus 48kHz",
-    videoKbps: null,
-    audioKbps: null,
-  };
 
   if (session.localStream) {
     session.localStream.getTracks().forEach((track) => track.stop());
@@ -1134,19 +1169,6 @@ export async function stopScreenShare() {
     session.screenStream = null;
   }
   session.screenSharing = false;
-  session.handRaised = false;
-  session.networkStatus = "good";
-  session.networkMs = null;
-  session.qualityTier = "high";
-  session.appliedLocalVideoTier = null;
-  session.streamQuality = {
-    tier: "high",
-    videoLabel: "1080p60",
-    audioTier: "high",
-    codecLabel: "Opus 48kHz",
-    videoKbps: null,
-    audioKbps: null,
-  };
 
   const isVoiceOnly = session.roomData?.callMode === "voice";
   const cameraTrack = !isVoiceOnly
@@ -1708,6 +1730,62 @@ export async function syncNetworkQuality(ms, isOffline = false) {
   return profile;
 }
 
+export function setTranslationPreference(enabled, lang = "en") {
+  session.translationEnabled = Boolean(enabled);
+  session.preferredLang = lang === "ta" ? "ta" : "en";
+
+  const payload = JSON.stringify({
+    type: "lang-pref",
+    enabled: session.translationEnabled,
+    lang: session.preferredLang,
+  });
+
+  session.peers.forEach((entry) => {
+    if (entry.dataChannel && entry.dataChannel.readyState === "open") {
+      try {
+        entry.dataChannel.send(payload);
+      } catch {
+        // Ignore closed channel errors
+      }
+    }
+  });
+
+  if (session.roomId && session.myUid) {
+    updateDoc(doc(db, "rooms", session.roomId, "participants", session.myUid), {
+      translationEnabled: session.translationEnabled,
+      preferredLang: session.preferredLang,
+    }).catch(() => {});
+  }
+
+  notifyListeners();
+}
+
+export function broadcastTranslatedSpeech(payload) {
+  if (!payload || !session.roomId) return 0;
+  const serialized = JSON.stringify({
+    type: "translated-speech",
+    payload,
+  });
+
+  let sentCount = 0;
+  session.peers.forEach((entry, uid) => {
+    if (entry.dataChannel && entry.dataChannel.readyState === "open") {
+      try {
+        entry.dataChannel.send(serialized);
+        sentCount += 1;
+      } catch (err) {
+        console.warn(`[TF-AI] Failed to send translation to peer ${uid}:`, err);
+      }
+    } else {
+      console.warn(
+        `[TF-AI] DataChannel not open for peer ${uid} (state: ${entry.dataChannel?.readyState || "none"})`
+      );
+    }
+  });
+
+  return sentCount;
+}
+
 // Expose globally so both home.js and Babel/React room.js can use it seamlessly
 window.TFWebRTC = {
   MAX_ROOM_MEMBERS,
@@ -1727,6 +1805,8 @@ window.TFWebRTC = {
   toggleHandRaise,
   getNetworkLatencyMs,
   syncNetworkQuality,
+  setTranslationPreference,
+  broadcastTranslatedSpeech,
   sendRoomChatMessage,
   getSessionState,
   subscribe: subscribeWebRTC,
