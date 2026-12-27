@@ -8,8 +8,8 @@ const TRANSLATIONS = {
     chat: "Chat",
     people: "People",
     lowLatency: "Low latency",
-    gridActive: "Grid layout active",
-    spotlightActive: "Spotlight view active",
+    fullScreen: "Full screen",
+    exitFullScreen: "Exit full screen",
     messageToRoom: "Message to room",
     writeMessage: "Write a message...",
     leaveCall: "Leave call",
@@ -23,6 +23,7 @@ const TRANSLATIONS = {
     hostOnlyBadge: "Host only",
     hostOnlyChatNotice:
       "Only the host can send messages in this room. You can view host messages here.",
+    videoLockedVoice: "Camera is off for voice calls",
   },
   ta: {
     encrypted: "HD மறைகுறியாக்கம்",
@@ -31,8 +32,8 @@ const TRANSLATIONS = {
     chat: "அரட்டை",
     people: "பங்கேற்பாளர்கள்",
     lowLatency: "குறைந்த தாமதம்",
-    gridActive: "கட்டம் (Grid) செயலில்",
-    spotlightActive: "முதன்மைக் காட்சி",
+    fullScreen: "முழுத் திரை",
+    exitFullScreen: "முழுத் திரையை மூடு",
     messageToRoom: "அறைக்கு செய்தி",
     writeMessage: "செய்தி எழுதவும்...",
     leaveCall: "அழைப்பை முடிக்கவும்",
@@ -46,17 +47,13 @@ const TRANSLATIONS = {
     hostOnlyBadge: "நிகழ்ச்சியாளர் மட்டும்",
     hostOnlyChatNotice:
       "இந்த அறையில் நிகழ்ச்சியாளர் மட்டுமே செய்தி அனுப்ப முடியும். நீங்கள் செய்திகளை மட்டும் பார்க்கலாம்.",
+    videoLockedVoice: "குரல் அழைப்பில் கேமரா முடக்கப்பட்டுள்ளது",
   },
 };
 
 const INITIAL_MESSAGES = [];
 
-function formatTimer(totalSeconds) {
-  const hrs = String(Math.floor(totalSeconds / 3600)).padStart(2, "0");
-  const mins = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, "0");
-  const secs = String(totalSeconds % 60).padStart(2, "0");
-  return `${hrs}:${mins}:${secs}`;
-}
+
 
 function getCurrentTime() {
   const now = new Date();
@@ -143,6 +140,176 @@ function VideoStream({ stream, muted = false, hiddenVideo = false, className = "
   );
 }
 
+function useLiveSpeakers(isOpen, rtcState, micOn) {
+  const [speakerState, setSpeakerState] = useState({
+    speakingIds: [],
+    lastSpokeAt: {},
+  });
+  const audioCtxRef = useRef(null);
+  const analysersRef = useRef(new Map());
+  const holdUntilRef = useRef({});
+  const lastSpokeRef = useRef({});
+
+  useEffect(() => {
+    if (!isOpen) {
+      analysersRef.current.forEach((entry) => {
+        try {
+          entry.source.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      });
+      analysersRef.current.clear();
+      holdUntilRef.current = {};
+      lastSpokeRef.current = {};
+      setSpeakerState({ speakingIds: [], lastSpokeAt: {} });
+      return undefined;
+    }
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return undefined;
+
+    if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+      try {
+        audioCtxRef.current = new AudioCtx();
+      } catch {
+        return undefined;
+      }
+    }
+
+    const audioCtx = audioCtxRef.current;
+    const resumeAudio = () => {
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+    };
+    resumeAudio();
+    window.addEventListener("pointerdown", resumeAudio, { passive: true });
+    window.addEventListener("keydown", resumeAudio, { passive: true });
+
+    const localId = rtcState.myUid || "local";
+    const candidates = [
+      { id: localId, stream: rtcState.localStream, enabled: micOn },
+      ...(rtcState.peers || []).map((peer) => ({
+        id: peer.uid,
+        stream: peer.stream,
+        enabled: peer.audioEnabled !== false,
+      })),
+    ];
+
+    const activeIds = new Set();
+    candidates.forEach(({ id, stream, enabled }) => {
+      const hasLiveAudio =
+        enabled &&
+        stream &&
+        typeof stream.getAudioTracks === "function" &&
+        stream.getAudioTracks().some((t) => t.readyState === "live" && t.enabled);
+
+      if (!hasLiveAudio) {
+        const old = analysersRef.current.get(id);
+        if (old) {
+          try {
+            old.source.disconnect();
+          } catch {
+            // Ignore
+          }
+          analysersRef.current.delete(id);
+        }
+        delete holdUntilRef.current[id];
+        return;
+      }
+
+      activeIds.add(id);
+      const existing = analysersRef.current.get(id);
+      if (existing && existing.stream === stream) return;
+
+      if (existing) {
+        try {
+          existing.source.disconnect();
+        } catch {
+          // Ignore
+        }
+      }
+
+      try {
+        const source = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.5;
+        source.connect(analyser);
+        analysersRef.current.set(id, {
+          stream,
+          source,
+          analyser,
+          data: new Uint8Array(analyser.fftSize),
+        });
+      } catch {
+        // Ignore streams without audio tracks
+      }
+    });
+
+    for (const trackedId of Array.from(analysersRef.current.keys())) {
+      if (!activeIds.has(trackedId)) {
+        const old = analysersRef.current.get(trackedId);
+        try {
+          old.source.disconnect();
+        } catch {
+          // Ignore
+        }
+        analysersRef.current.delete(trackedId);
+        delete holdUntilRef.current[trackedId];
+      }
+    }
+
+    const SPEAK_THRESHOLD = 0.022;
+    const HOLD_MS = 650;
+
+    const timer = setInterval(() => {
+      if (audioCtx.state === "suspended") return;
+      const now = Date.now();
+      const nextSpeaking = [];
+
+      analysersRef.current.forEach((entry, id) => {
+        entry.analyser.getByteTimeDomainData(entry.data);
+        let sumSquares = 0;
+        for (let i = 0; i < entry.data.length; i += 1) {
+          const centered = (entry.data[i] - 128) / 128;
+          sumSquares += centered * centered;
+        }
+        const rms = Math.sqrt(sumSquares / entry.data.length);
+
+        if (rms >= SPEAK_THRESHOLD) {
+          holdUntilRef.current[id] = now + HOLD_MS;
+          lastSpokeRef.current[id] = now;
+        }
+
+        if ((holdUntilRef.current[id] || 0) > now) {
+          nextSpeaking.push(id);
+        }
+      });
+
+      setSpeakerState((prev) => {
+        const sameLength = prev.speakingIds.length === nextSpeaking.length;
+        const sameIds =
+          sameLength && nextSpeaking.every((id) => prev.speakingIds.includes(id));
+        if (sameIds) return prev;
+        return {
+          speakingIds: nextSpeaking,
+          lastSpokeAt: { ...lastSpokeRef.current },
+        };
+      });
+    }, 120);
+
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("pointerdown", resumeAudio);
+      window.removeEventListener("keydown", resumeAudio);
+    };
+  }, [isOpen, rtcState, micOn]);
+
+  return speakerState;
+}
+
 function RoomApp() {
   const [isOpen, setIsOpen] = useState(window.location.hash === "#room");
   const [roomInfo, setRoomInfo] = useState({
@@ -155,10 +322,9 @@ function RoomApp() {
 
   const [lang, setLang] = useState("en");
   const [activeTab, setActiveTab] = useState("chat");
-  const [isRecording, setIsRecording] = useState(true);
-  const [recSeconds, setRecSeconds] = useState(42 * 60 + 18); // Starts at 00:42:18
+  
   const [activeSpeakerId, setActiveSpeakerId] = useState("local");
-  const [isSpotlight, setIsSpotlight] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
 
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(true);
@@ -176,8 +342,9 @@ function RoomApp() {
     return window.TFWebRTC.subscribe((nextState) => {
       setRtcState(nextState);
       if (nextState.connected) {
+        const voiceRoom = nextState.roomData?.callMode === "voice";
         setMicOn(nextState.audioEnabled);
-        setCamOn(nextState.videoEnabled);
+        setCamOn(voiceRoom ? false : nextState.videoEnabled);
         if (Array.isArray(nextState.chatMessages)) {
           setMessages(nextState.chatMessages);
         }
@@ -227,22 +394,41 @@ function RoomApp() {
     };
   }, []);
 
-  // Hide lobby automatically if loaded directly with #room
+  // Hide lobby automatically if loaded directly with #room & exit fullscreen on call leave
   useEffect(() => {
     if (isOpen) {
       const lobby = document.querySelector(".page-wrapper");
       if (lobby) lobby.style.display = "none";
+    } else {
+      const fsElement =
+        document.fullscreenElement || document.webkitFullscreenElement;
+      if (fsElement) {
+        if (document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+        }
+      }
     }
   }, [isOpen]);
 
-  // Live recording timer
+  // Keep Full Screen toggle synced when user presses Esc or exits fullscreen
   useEffect(() => {
-    if (!isOpen || !isRecording) return undefined;
-    const timer = setInterval(() => {
-      setRecSeconds((prev) => prev + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [isOpen, isRecording]);
+    const syncFullScreen = () => {
+      setIsFullScreen(
+        Boolean(document.fullscreenElement || document.webkitFullscreenElement)
+      );
+    };
+
+    document.addEventListener("fullscreenchange", syncFullScreen);
+    document.addEventListener("webkitfullscreenchange", syncFullScreen);
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFullScreen);
+      document.removeEventListener("webkitfullscreenchange", syncFullScreen);
+    };
+  }, []);
+
+  
 
   // Auto-scroll chat on new message
   useEffect(() => {
@@ -250,6 +436,8 @@ function RoomApp() {
       chatEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
   }, [messages, activeTab]);
+
+  const { speakingIds, lastSpokeAt } = useLiveSpeakers(isOpen, rtcState, micOn);
 
   if (!isOpen) return null;
 
@@ -270,6 +458,8 @@ function RoomApp() {
       ? rtcState.roomData.allowMemberChat
       : roomInfo.allowMemberChat !== false;
   const canSendChat = allowMemberChat || isLocalHost;
+  const isVoiceOnly = (rtcState.roomData?.callMode || roomInfo.mode) === "voice";
+  const effectiveCamOn = isVoiceOnly ? false : camOn;
   const tileBgClasses = [
     "room-tile-bg-elena",
     "room-tile-bg-marcus",
@@ -280,13 +470,14 @@ function RoomApp() {
   const localParticipant = {
     id: rtcState.myUid || "local",
     isLocal: true,
+    isHost: isLocalHost,
     name: localName,
     initials: getInitialsFromName(localName),
     role: isLocalHost ? `${t.host} · ${t.you}` : t.you,
     roleAccent: true,
     bgClass: "room-tile-bg-devon",
     micState: micOn ? "active" : "muted",
-    camEnabled: camOn,
+    camEnabled: effectiveCamOn,
     hand: handRaised,
     stream: rtcState.localStream || null,
   };
@@ -296,24 +487,51 @@ function RoomApp() {
     return {
       id: peer.uid,
       isLocal: false,
+      isHost: peerIsHost,
       name: peer.name || "Guest",
       initials: getInitialsFromName(peer.name),
       role: peerIsHost ? t.host : "Member",
       roleAccent: peerIsHost,
       bgClass: tileBgClasses[index % tileBgClasses.length],
       micState: peer.audioEnabled ? "active" : "muted",
-      camEnabled: peer.videoEnabled,
+      camEnabled: isVoiceOnly ? false : peer.videoEnabled,
       hand: false,
       stream: peer.stream || null,
     };
   });
 
-  const participants = [localParticipant, ...remoteParticipants];
+  // Always keep Host at #1 top position and place speaking / most-recent speaker right next to Host
+  const participants = [localParticipant, ...remoteParticipants]
+    .map((person, index) => ({ ...person, _orderIndex: index }))
+    .sort((a, b) => {
+      if (a.isHost !== b.isHost) return a.isHost ? -1 : 1;
 
-  const spotlightPerson =
-    participants.find((p) => p.id === activeSpeakerId) || participants[0];
-  const visibleParticipants =
-    isSpotlight && spotlightPerson ? [spotlightPerson] : participants;
+      const aSpeaking = a.micState !== "muted" && speakingIds.includes(a.id);
+      const bSpeaking = b.micState !== "muted" && speakingIds.includes(b.id);
+      if (aSpeaking !== bSpeaking) return aSpeaking ? -1 : 1;
+
+      const aLast = lastSpokeAt[a.id] || 0;
+      const bLast = lastSpokeAt[b.id] || 0;
+      if (aLast !== bLast) return bLast - aLast;
+
+      return a._orderIndex - b._orderIndex;
+    });
+
+  const visibleParticipants = participants;
+
+  const gridCount = visibleParticipants.length;
+  const gridLayoutClass =
+    gridCount <= 1
+      ? "grid-count-1"
+      : gridCount === 2
+        ? "grid-count-2"
+        : gridCount <= 4
+          ? "grid-count-4"
+          : gridCount <= 6
+            ? "grid-count-6"
+            : gridCount <= 9
+              ? "grid-count-9"
+              : "grid-count-16";
 
   const handleSendMessage = (event) => {
     event.preventDefault();
@@ -349,6 +567,31 @@ function RoomApp() {
       ]);
     }
     setDraftMessage("");
+  };
+
+  const handleToggleFullScreen = async () => {
+    const fsElement =
+      document.fullscreenElement || document.webkitFullscreenElement;
+
+    try {
+      if (!fsElement) {
+        const target = document.documentElement;
+        if (target.requestFullscreen) {
+          await target.requestFullscreen();
+        } else if (target.webkitRequestFullscreen) {
+          await target.webkitRequestFullscreen();
+        } else {
+          triggerGlobalToast("Full screen is not supported on this browser.");
+        }
+      } else if (document.exitFullscreen) {
+        await document.exitFullscreen();
+      } else if (document.webkitExitFullscreen) {
+        await document.webkitExitFullscreen();
+      }
+    } catch (err) {
+      console.error("Fullscreen toggle error:", err);
+      triggerGlobalToast("Unable to switch full screen mode.");
+    }
   };
 
   const handleInviteCopy = async () => {
@@ -405,10 +648,7 @@ function RoomApp() {
             <span>{t.encrypted}</span>
           </span>
 
-          <span className={`room-pill room-pill-rec ${isRecording ? "" : "is-paused"}`}>
-            <span className="room-dot-red"></span>
-            <span>REC {formatTimer(recSeconds)}</span>
-          </span>
+          
         </div>
 
         <div className="room-topbar-right">
@@ -473,13 +713,16 @@ function RoomApp() {
       <div className="room-main">
         {/* Left: Video Grid + Telemetry Footer */}
         <section className="room-stage-col" aria-label="Video participants">
-          <div className={`room-video-grid ${isSpotlight ? "is-spotlight" : ""}`}>
+          <div className={`room-video-grid ${gridLayoutClass}`}>
             {visibleParticipants.map((person) => {
-              const isSpeaking = activeSpeakerId === person.id;
+              const isLiveSpeaking =
+                person.micState !== "muted" && speakingIds.includes(person.id);
+              const showMicBadge =
+                person.micState === "muted" || isLiveSpeaking;
               return (
                 <article
                   key={person.id}
-                  className={`room-video-tile ${isSpeaking ? "is-speaking" : ""}`}
+                  className={`room-video-tile ${isLiveSpeaking ? "is-speaking is-live-speaking" : ""}`}
                   onClick={() => setActiveSpeakerId(person.id)}
                 >
                   <div className={`room-tile-backdrop ${person.bgClass}`}>
@@ -511,7 +754,7 @@ function RoomApp() {
 
                   <div className="room-tile-footer">
                     <div className="room-name-pill">
-                      {isSpeaking && (
+                      {isLiveSpeaking && (
                         <svg className="room-icon-sm room-icon-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
                           <line x1="4" y1="10" x2="4" y2="14" />
                           <line x1="9" y1="6" x2="9" y2="18" />
@@ -525,9 +768,17 @@ function RoomApp() {
                       </span>
                     </div>
 
-                    <span className={`room-mic-badge is-${person.micState}`}>
-                      <MicIcon muted={person.micState === "muted"} />
-                    </span>
+                    {showMicBadge && (
+                      <span
+                        className={`room-mic-badge ${
+                          person.micState === "muted"
+                            ? "is-muted"
+                            : "is-active is-speaking-mic"
+                        }`}
+                      >
+                        <MicIcon muted={person.micState === "muted"} />
+                      </span>
+                    )}
                   </div>
                 </article>
               );
@@ -547,16 +798,31 @@ function RoomApp() {
 
             <button
               type="button"
-              className="room-layout-btn"
-              onClick={() => setIsSpotlight((prev) => !prev)}
+              role="switch"
+              aria-checked={isFullScreen}
+              className={`room-layout-btn room-fullscreen-btn ${isFullScreen ? "is-on" : ""}`}
+              onClick={handleToggleFullScreen}
+              title={isFullScreen ? t.exitFullScreen : t.fullScreen}
             >
-              <svg className="room-icon-sm room-icon-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="3" width="7" height="7" rx="1" />
-                <rect x="14" y="3" width="7" height="7" rx="1" />
-                <rect x="14" y="14" width="7" height="7" rx="1" />
-                <rect x="3" y="14" width="7" height="7" rx="1" />
-              </svg>
-              <span>{isSpotlight ? t.spotlightActive : t.gridActive}</span>
+              {isFullScreen ? (
+                <svg className="room-icon-sm room-icon-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+                  <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+                  <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+                  <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
+                </svg>
+              ) : (
+                <svg className="room-icon-sm room-icon-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+                  <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+                  <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+                  <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+                </svg>
+              )}
+              <span>{isFullScreen ? t.exitFullScreen : t.fullScreen}</span>
+              <span className="room-fs-switch" aria-hidden="true">
+                <span className="room-fs-thumb"></span>
+              </span>
             </button>
           </div>
         </section>
@@ -712,21 +978,30 @@ function RoomApp() {
 
           <button
             type="button"
-            className={`room-ctrl-btn ${camOn ? "" : "is-red"}`}
+            className={`room-ctrl-btn ${effectiveCamOn ? "" : "is-red"} ${isVoiceOnly ? "is-voice-locked" : ""}`}
+            disabled={isVoiceOnly}
+            aria-disabled={isVoiceOnly}
             onClick={async () => {
+              if (isVoiceOnly) return;
               const nextCam = window.TFWebRTC?.getSessionState().connected
                 ? await window.TFWebRTC.toggleLocalVideo()
                 : !camOn;
               setCamOn(nextCam);
               triggerGlobalToast(nextCam ? "Camera turned on" : "Camera turned off");
             }}
-            title={camOn ? "Turn off camera" : "Turn on camera"}
-            aria-label="Toggle camera"
+            title={
+              isVoiceOnly
+                ? t.videoLockedVoice
+                : effectiveCamOn
+                  ? "Turn off camera"
+                  : "Turn on camera"
+            }
+            aria-label={isVoiceOnly ? t.videoLockedVoice : "Toggle camera"}
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <rect x="2" y="6" width="14" height="12" rx="2" />
               <path d="m22 8-6 4 6 4V8Z" />
-              {!camOn && <line x1="2" y1="2" x2="22" y2="22" />}
+              {!effectiveCamOn && <line x1="2" y1="2" x2="22" y2="22" />}
             </svg>
           </button>
 
@@ -749,21 +1024,7 @@ function RoomApp() {
             </svg>
           </button>
 
-          <button
-            type="button"
-            className={`room-ctrl-btn ${isRecording ? "is-red" : ""}`}
-            onClick={() => {
-              setIsRecording((prev) => !prev);
-              triggerGlobalToast(isRecording ? "Recording paused" : "Recording resumed");
-            }}
-            title="Toggle recording"
-            aria-label="Toggle recording"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="12" cy="12" r="8" />
-              <circle cx="12" cy="12" r="3.5" fill="currentColor" />
-            </svg>
-          </button>
+          
 
           <button
             type="button"

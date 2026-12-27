@@ -4,6 +4,7 @@ import {
   getSecureRoomInfo,
   joinSecureRoom,
   submitCallRating,
+  watchRoomActiveStatus,
 } from "./webrtc-room.js";
 import {
   GoogleAuthProvider,
@@ -87,6 +88,305 @@ function initHomePage() {
   if (allowMemberChatToggle) {
     allowMemberChatToggle.addEventListener("change", syncChatToggleText);
     syncChatToggleText();
+  }
+
+  // Schedule Room UI, 5-Minute Host Browser Reminder & Entry Gate
+  const scheduleRoomToggle = document.getElementById("scheduleRoomToggle");
+  const schedulePickerWrap = document.getElementById("schedulePickerWrap");
+  const scheduleDateTimeInput = document.getElementById("scheduleDateTimeInput");
+  const scheduleToggleSubtext = document.getElementById("scheduleToggleSubtext");
+
+  const scheduleWaitModal = document.getElementById("scheduleWaitModal");
+  const closeScheduleModalBtn = document.getElementById("closeScheduleModalBtn");
+  const scheduleModalDismissBtn = document.getElementById("scheduleModalDismissBtn");
+  const scheduleModalEnterBtn = document.getElementById("scheduleModalEnterBtn");
+  const scheduleModalBadge = document.getElementById("scheduleModalBadge");
+  const scheduleModalTitle = document.getElementById("scheduleModalTitle");
+  const scheduleModalMessage = document.getElementById("scheduleModalMessage");
+  const scheduleModalDateTime = document.getElementById("scheduleModalDateTime");
+  const scheduleModalCountdown = document.getElementById("scheduleModalCountdown");
+
+  const hostReminderBanner = document.getElementById("hostReminderBanner");
+  const hostReminderTitle = document.getElementById("hostReminderTitle");
+  const hostReminderText = document.getElementById("hostReminderText");
+  const closeHostReminderBtn = document.getElementById("closeHostReminderBtn");
+
+  const TF_HOST_SCHEDULES_KEY = "tfHostScheduledRooms";
+  const hostReminderTimers = new Map();
+  let scheduleCountdownTimer = null;
+  let scheduleOnReadyAction = null;
+  let hostReminderBannerTimer = null;
+
+  function toLocalDateTimeInputValue(date) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function formatScheduleDateTime(timestamp) {
+    return new Intl.DateTimeFormat(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(timestamp));
+  }
+
+  function formatCountdown(ms) {
+    const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+    const hrs = Math.floor(totalSeconds / 3600);
+    const mins = Math.floor((totalSeconds % 3600) / 60);
+    const secs = totalSeconds % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+  }
+
+  function requestHostNotificationPermission() {
+    if (!("Notification" in window)) return;
+    if (Notification.permission === "default") {
+      Notification.requestPermission().catch(() => {});
+    }
+  }
+
+  function showInPageHostReminder(title, body) {
+    if (!hostReminderBanner) return;
+    if (hostReminderTitle) hostReminderTitle.textContent = title;
+    if (hostReminderText) hostReminderText.textContent = body;
+    hostReminderBanner.classList.add("is-visible");
+    hostReminderBanner.setAttribute("aria-hidden", "false");
+    clearTimeout(hostReminderBannerTimer);
+    hostReminderBannerTimer = setTimeout(() => {
+      hostReminderBanner.classList.remove("is-visible");
+      hostReminderBanner.setAttribute("aria-hidden", "true");
+    }, 12000);
+  }
+
+  if (closeHostReminderBtn && hostReminderBanner) {
+    closeHostReminderBtn.addEventListener("click", () => {
+      hostReminderBanner.classList.remove("is-visible");
+      hostReminderBanner.setAttribute("aria-hidden", "true");
+    });
+  }
+
+  function sendHostReminderNotification(title, body, tag) {
+    showInPageHostReminder(title, body);
+    if (!("Notification" in window) || Notification.permission !== "granted") {
+      return;
+    }
+    try {
+      const iconUrl = new URL("img/TF logo.png", window.location.href).href;
+      const notification = new Notification(title, {
+        body,
+        icon: iconUrl,
+        badge: iconUrl,
+        tag,
+        requireInteraction: true,
+      });
+      notification.onclick = () => {
+        window.focus();
+        notification.close();
+      };
+    } catch (err) {
+        if (err.message === "ROOM_NOT_FOUND") {
+          keepButtonLocked = true;
+          pendingInviteRoom = null;
+          if (joinModalCapacity) joinModalCapacity.textContent = "Room ended";
+          joinModalRoomName.textContent = "Room unavailable";
+          joinModalMeta.textContent = "This room link is invalid or the call has already ended.";
+          joinPinSection.classList.add("is-hidden");
+          setJoinModalError("");
+          setJoinButtonLocked(true, "Join room");
+          return;
+        }
+      console.error("Browser reminder notification error:", err);
+    }
+  }
+
+  function readSavedHostSchedules() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(TF_HOST_SCHEDULES_KEY) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function writeSavedHostSchedules(list) {
+    try {
+      const now = Date.now();
+      const upcoming = list.filter((item) => item && item.scheduledAt > now - 60000);
+      localStorage.setItem(TF_HOST_SCHEDULES_KEY, JSON.stringify(upcoming));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function registerHostReminderTimers(item) {
+    if (!item?.roomId || !item?.scheduledAt) return;
+    const prevTimers = hostReminderTimers.get(item.roomId);
+    if (prevTimers) {
+      prevTimers.forEach((t) => clearTimeout(t));
+    }
+
+    const now = Date.now();
+    const fiveMinMs = 5 * 60 * 1000;
+    const msUntilFiveMin = item.scheduledAt - fiveMinMs - now;
+    const msUntilStart = item.scheduledAt - now;
+    const timers = [];
+
+    if (msUntilFiveMin > 0) {
+      timers.push(
+        setTimeout(() => {
+          sendHostReminderNotification(
+            "TF Reminder · Room Starts in 5 Minutes",
+            `Your scheduled room "${item.roomName}" begins at ${formatScheduleDateTime(item.scheduledAt)}. Get ready to host your call.`,
+            `tf-5min-${item.roomId}`
+          );
+        }, msUntilFiveMin)
+      );
+    }
+
+    if (msUntilStart > 0) {
+      timers.push(
+        setTimeout(() => {
+          sendHostReminderNotification(
+            "TF · Your Scheduled Room Is Live Now",
+            `"${item.roomName}" is ready to start. Open TF to enter your room now.`,
+            `tf-live-${item.roomId}`
+          );
+        }, msUntilStart)
+      );
+    }
+
+    if (timers.length > 0) {
+      hostReminderTimers.set(item.roomId, timers);
+    }
+  }
+
+  function saveAndScheduleHostReminder({ uid, roomId, roomName, scheduledAt }) {
+    if (!uid || !roomId || !scheduledAt) return;
+    const existing = readSavedHostSchedules().filter((item) => item.roomId !== roomId);
+    const record = { uid, roomId, roomName, scheduledAt: Number(scheduledAt) };
+    existing.push(record);
+    writeSavedHostSchedules(existing);
+    registerHostReminderTimers(record);
+  }
+
+  function restoreSavedHostReminders(uid) {
+    if (!uid) return;
+    const list = readSavedHostSchedules();
+    writeSavedHostSchedules(list);
+    list
+      .filter((item) => item.uid === uid && item.scheduledAt > Date.now())
+      .forEach((item) => registerHostReminderTimers(item));
+  }
+
+  function syncScheduleToggleUI() {
+    if (!scheduleRoomToggle || !schedulePickerWrap) return;
+    const enabled = scheduleRoomToggle.checked;
+    schedulePickerWrap.classList.toggle("is-open", enabled);
+    schedulePickerWrap.setAttribute("aria-hidden", String(!enabled));
+
+    if (scheduleToggleSubtext) {
+      scheduleToggleSubtext.textContent = enabled
+        ? "Entry unlocks at the scheduled time · 5-minute host reminder enabled"
+        : "Start instantly, or turn on to set a scheduled date & time";
+    }
+
+    if (enabled && scheduleDateTimeInput) {
+      const now = new Date();
+      scheduleDateTimeInput.min = toLocalDateTimeInputValue(now);
+      if (!scheduleDateTimeInput.value) {
+        const defaultStart = new Date(now.getTime() + 15 * 60 * 1000);
+        scheduleDateTimeInput.value = toLocalDateTimeInputValue(defaultStart);
+      }
+      requestHostNotificationPermission();
+    }
+  }
+
+  if (scheduleRoomToggle) {
+    scheduleRoomToggle.addEventListener("change", syncScheduleToggleUI);
+    syncScheduleToggleUI();
+  }
+
+  function closeScheduleWaitModal() {
+    clearInterval(scheduleCountdownTimer);
+    scheduleCountdownTimer = null;
+    scheduleOnReadyAction = null;
+    if (!scheduleWaitModal) return;
+    scheduleWaitModal.classList.remove("is-visible");
+    scheduleWaitModal.setAttribute("aria-hidden", "true");
+  }
+
+  function openScheduleWaitModal({
+    roomName,
+    scheduledAt,
+    isHost = false,
+    onReady = null,
+  }) {
+    if (!scheduleWaitModal) return;
+    clearInterval(scheduleCountdownTimer);
+    scheduleOnReadyAction = onReady;
+
+    const targetMs = Number(scheduledAt);
+    if (scheduleModalTitle) scheduleModalTitle.textContent = roomName || "Scheduled room";
+    if (scheduleModalDateTime) {
+      scheduleModalDateTime.textContent = formatScheduleDateTime(targetMs);
+    }
+
+    const updateCountdown = () => {
+      const remaining = targetMs - Date.now();
+      if (remaining <= 0) {
+        clearInterval(scheduleCountdownTimer);
+        scheduleCountdownTimer = null;
+        if (scheduleModalBadge) scheduleModalBadge.textContent = "Room is live now";
+        if (scheduleModalMessage) {
+          scheduleModalMessage.textContent =
+            "The scheduled time has arrived. You can enter the room now.";
+        }
+        if (scheduleModalCountdown) scheduleModalCountdown.textContent = "Ready to enter";
+        if (scheduleModalEnterBtn) {
+          scheduleModalEnterBtn.disabled = false;
+          scheduleModalEnterBtn.textContent = isHost ? "Enter room now" : "Join room now";
+        }
+      } else {
+        if (scheduleModalBadge) scheduleModalBadge.textContent = "Scheduled room";
+        if (scheduleModalMessage) {
+          scheduleModalMessage.textContent = isHost
+            ? "This room is scheduled for later. You will receive a browser reminder 5 minutes before it starts."
+            : "This room has not started yet. Please return at the scheduled time to join.";
+        }
+        if (scheduleModalCountdown) {
+          scheduleModalCountdown.textContent = `Starts in ${formatCountdown(remaining)}`;
+        }
+        if (scheduleModalEnterBtn) {
+          scheduleModalEnterBtn.disabled = true;
+          scheduleModalEnterBtn.textContent = "Not started yet";
+        }
+      }
+    };
+
+    updateCountdown();
+    scheduleCountdownTimer = setInterval(updateCountdown, 1000);
+    scheduleWaitModal.classList.add("is-visible");
+    scheduleWaitModal.setAttribute("aria-hidden", "false");
+  }
+
+  if (closeScheduleModalBtn) {
+    closeScheduleModalBtn.addEventListener("click", closeScheduleWaitModal);
+  }
+  if (scheduleModalDismissBtn) {
+    scheduleModalDismissBtn.addEventListener("click", closeScheduleWaitModal);
+  }
+  if (scheduleModalEnterBtn) {
+    scheduleModalEnterBtn.addEventListener("click", () => {
+      if (scheduleModalEnterBtn.disabled) return;
+      const action = scheduleOnReadyAction;
+      closeScheduleWaitModal();
+      if (typeof action === "function") {
+        action();
+      }
+    });
   }
 
   const roomReadyBadge = document.getElementById("roomReadyBadge");
@@ -300,6 +600,22 @@ function initHomePage() {
     const submitBtn = roomForm.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
 
+    const isScheduled = Boolean(scheduleRoomToggle && scheduleRoomToggle.checked);
+    let scheduledAtMs = null;
+
+    if (isScheduled) {
+      const rawDateTime = scheduleDateTimeInput ? scheduleDateTimeInput.value : "";
+      const parsedTime = rawDateTime ? new Date(rawDateTime).getTime() : NaN;
+      if (!rawDateTime || Number.isNaN(parsedTime) || parsedTime <= Date.now() + 30000) {
+        if (submitBtn) submitBtn.disabled = false;
+        if (scheduleDateTimeInput) scheduleDateTimeInput.focus();
+        showToast("Please select a future date and time for your scheduled room.");
+        return;
+      }
+      scheduledAtMs = parsedTime;
+      requestHostNotificationPermission();
+    }
+
     try {
       const allowMemberChat = allowMemberChatToggle
         ? allowMemberChatToggle.checked
@@ -310,6 +626,8 @@ function initHomePage() {
         callMode: selectedMode,
         requirePasscode: requirePin,
         allowMemberChat,
+        isScheduled,
+        scheduledAt: scheduledAtMs,
         pin: enteredPin,
         hostName: activeUserProfile.username,
       });
@@ -320,7 +638,27 @@ function initHomePage() {
       generatedLinkText.textContent = created.roomUrl;
       generatedLinkText.title = created.roomUrl;
       syncPassPinDisplay();
+
+      if (created.isScheduled && created.scheduledAt && auth.currentUser) {
+        saveAndScheduleHostReminder({
+          uid: auth.currentUser.uid,
+          roomId: created.roomId,
+          roomName: created.roomName,
+          scheduledAt: created.scheduledAt,
+        });
+      }
     } catch (err) {
+        if (err.message === "ROOM_NOT_FOUND") {
+          keepButtonLocked = true;
+          pendingInviteRoom = null;
+          if (joinModalCapacity) joinModalCapacity.textContent = "Room ended";
+          joinModalRoomName.textContent = "Room unavailable";
+          joinModalMeta.textContent = "This room link is invalid or the call has already ended.";
+          joinPinSection.classList.add("is-hidden");
+          setJoinModalError("");
+          setJoinButtonLocked(true, "Join room");
+          return;
+        }
       console.error("Secure room creation error:", err);
       showToast("Unable to create the room right now. Please try again.");
       return;
@@ -345,7 +683,13 @@ function initHomePage() {
     void roomReadyBadge.offsetWidth;
     roomReadyBadge.classList.add("is-pulsing");
 
-    showToast("Room link is ready to share!");
+    if (window.__tfActiveCreatedRoom?.isScheduled && window.__tfActiveCreatedRoom?.scheduledAt) {
+      showToast(
+        `Room scheduled for ${formatScheduleDateTime(window.__tfActiveCreatedRoom.scheduledAt)}. Reminder set!`
+      );
+    } else {
+      showToast("Room link is ready to share!");
+    }
   });
 
   // Copy link
@@ -358,7 +702,12 @@ function initHomePage() {
     const pinInfo = requirePasscodeToggle.checked
       ? ` (PIN: ${getPinValue()})`
       : "";
-    const shareText = `Join "${passRoomTitle.textContent}" on TF${pinInfo}: ${currentRoomUrl}`;
+    const createdRoom = window.__tfActiveCreatedRoom;
+    const scheduleInfo =
+      createdRoom?.isScheduled && createdRoom?.scheduledAt
+        ? ` · Scheduled for ${formatScheduleDateTime(createdRoom.scheduledAt)}`
+        : "";
+    const shareText = `Join "${passRoomTitle.textContent}" on TF${scheduleInfo}${pinInfo}: ${currentRoomUrl}`;
 
     if (navigator.share) {
       try {
@@ -389,19 +738,284 @@ function initHomePage() {
 
   const lobbyWrapper = document.querySelector(".page-wrapper");
 
-  // Enter room now -> connect WebRTC & mount React Room view
+  // Secure tab-scoped room session storage (for reload auto-rejoin & member rejoin card)
+  const TF_ACTIVE_ROOM_KEY = "tfActiveRoomSession";
+  const TF_LEFT_ROOM_KEY = "tfLeftRoomSession";
+  let unsubRejoinWatcher = null;
+  let currentLeftRoomSession = null;
+
+  function readRoomSession(key, expectedUid) {
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.roomId || !parsed.uid) return null;
+      if (expectedUid && parsed.uid !== expectedUid) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveActiveRoomSession(data) {
+    if (!data?.roomId || !data?.uid) return;
+    try {
+      sessionStorage.setItem(TF_ACTIVE_ROOM_KEY, JSON.stringify(data));
+      sessionStorage.removeItem(TF_LEFT_ROOM_KEY);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function clearActiveRoomSession() {
+    sessionStorage.removeItem(TF_ACTIVE_ROOM_KEY);
+  }
+
+  function saveLeftRoomSession(data) {
+    if (!data?.roomId || !data?.uid) return;
+    try {
+      sessionStorage.setItem(TF_LEFT_ROOM_KEY, JSON.stringify(data));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function clearLeftRoomSession() {
+    sessionStorage.removeItem(TF_LEFT_ROOM_KEY);
+    currentLeftRoomSession = null;
+  }
+
+  function hideRejoinRoomBanner(clearSaved = false) {
+    if (unsubRejoinWatcher) {
+      unsubRejoinWatcher();
+      unsubRejoinWatcher = null;
+    }
+    const banner = document.getElementById("rejoinRoomBanner");
+    if (banner) {
+      banner.classList.remove("is-visible");
+      banner.setAttribute("aria-hidden", "true");
+    }
+    if (clearSaved) {
+      clearLeftRoomSession();
+    }
+  }
+
+  async function showRejoinRoomBanner(savedSession) {
+    const user = auth.currentUser;
+    if (!user || !savedSession || savedSession.uid !== user.uid || savedSession.isHost) {
+      hideRejoinRoomBanner(true);
+      return;
+    }
+
+    const banner = document.getElementById("rejoinRoomBanner");
+    const titleEl = document.getElementById("rejoinBannerTitle");
+    const metaEl = document.getElementById("rejoinBannerMeta");
+    const capEl = document.getElementById("rejoinBannerCapacity");
+    const rejoinBtn = document.getElementById("rejoinRoomBtn");
+    if (!banner) return;
+
+    try {
+      const info = await getSecureRoomInfo(savedSession.roomId);
+      if (!info.exists || info.room?.active === false) {
+        hideRejoinRoomBanner(true);
+        return;
+      }
+
+      currentLeftRoomSession = {
+        ...savedSession,
+        roomName: info.room.roomName || savedSession.roomName,
+        hostName: info.room.hostName || savedSession.hostName || "Host",
+        mode: info.room.callMode || savedSession.mode || "video",
+        requirePasscode: Boolean(info.room.requirePasscode),
+        allowMemberChat: info.room.allowMemberChat !== false,
+      };
+      saveLeftRoomSession(currentLeftRoomSession);
+
+      if (titleEl) titleEl.textContent = currentLeftRoomSession.roomName;
+      if (metaEl) {
+        metaEl.textContent = `Host: ${currentLeftRoomSession.hostName} · ${
+          currentLeftRoomSession.mode === "voice" ? "Voice only" : "Video & voice"
+        }`;
+      }
+      if (capEl) {
+        capEl.textContent = `· ${info.participantCount} / ${info.room.maxMembers || 16} in room`;
+      }
+      if (rejoinBtn) {
+        rejoinBtn.disabled = Boolean(info.isFull);
+      }
+
+      banner.classList.add("is-visible");
+      banner.setAttribute("aria-hidden", "false");
+
+      if (unsubRejoinWatcher) unsubRejoinWatcher();
+      unsubRejoinWatcher = watchRoomActiveStatus(savedSession.roomId, (status) => {
+        if (!status.active) {
+          hideRejoinRoomBanner(true);
+          return;
+        }
+        if (capEl) {
+          capEl.textContent = `· ${status.participantCount} / ${status.maxMembers} in room`;
+        }
+        if (rejoinBtn) {
+          rejoinBtn.disabled = Boolean(status.isFull);
+        }
+      });
+    } catch {
+      hideRejoinRoomBanner(true);
+    }
+  }
+
+  async function rejoinSavedRoom(savedSession, profile, { isReload = false } = {}) {
+    const user = auth.currentUser;
+    if (!user || !savedSession || savedSession.uid !== user.uid) {
+      clearActiveRoomSession();
+      hideRejoinRoomBanner(true);
+      hideRoomJoinLoader();
+      return;
+    }
+
+    showRoomJoinLoader(
+      "Rejoining your room...",
+      "Restoring your call connection, please wait."
+    );
+
+    try {
+      const info = await getSecureRoomInfo(savedSession.roomId);
+      if (!info.exists || info.room?.active === false) {
+        clearActiveRoomSession();
+        hideRejoinRoomBanner(true);
+        hideRoomJoinLoader();
+        showToast("This call has already ended.");
+        return;
+      }
+
+      if (info.isFull) {
+        clearActiveRoomSession();
+        hideRoomJoinLoader();
+        showToast("This room is full (maximum 16 people).");
+        return;
+      }
+
+      if (info.room.requirePasscode && !savedSession.pinProof) {
+        clearActiveRoomSession();
+        hideRejoinRoomBanner(true);
+        openSharedRoomInvite(savedSession.roomId, profile);
+        return;
+      }
+
+      const rtcState = await joinSecureRoom({
+        roomId: savedSession.roomId,
+        pinProof: savedSession.pinProof || "",
+        profile,
+      });
+
+      const resolvedIsHost = info.room.hostUid === user.uid;
+      const verifiedSession = {
+        uid: user.uid,
+        roomId: savedSession.roomId,
+        roomName: info.room.roomName,
+        hostName: info.room.hostName || "Host",
+        mode: info.room.callMode || "video",
+        roomUrl:
+          savedSession.roomUrl ||
+          window.TFWebRTC?.buildDeployedRoomUrl(savedSession.roomId) ||
+          window.location.href,
+        requirePasscode: Boolean(info.room.requirePasscode),
+        allowMemberChat: info.room.allowMemberChat !== false,
+        isHost: resolvedIsHost,
+        pinProof: rtcState.pinProof || savedSession.pinProof || "",
+      };
+
+      saveActiveRoomSession(verifiedSession);
+      hideRejoinRoomBanner(true);
+      hideRoomJoinLoader();
+
+      if (lobbyWrapper) {
+        lobbyWrapper.style.display = "none";
+      }
+
+      window.dispatchEvent(
+        new CustomEvent("tf:enter-room", {
+          detail: {
+            roomId: verifiedSession.roomId,
+            roomName: verifiedSession.roomName,
+            mode: verifiedSession.mode,
+            roomUrl: verifiedSession.roomUrl,
+            pin: "",
+            requirePasscode: verifiedSession.requirePasscode,
+            allowMemberChat: verifiedSession.allowMemberChat,
+            isHost: resolvedIsHost,
+          },
+        })
+      );
+
+      showToast(
+        isReload
+          ? `Reconnected to ${verifiedSession.roomName}`
+          : `Rejoined ${verifiedSession.roomName}`
+      );
+    } catch (err) {
+        if (err.message === "ROOM_NOT_FOUND") {
+          keepButtonLocked = true;
+          pendingInviteRoom = null;
+          if (joinModalCapacity) joinModalCapacity.textContent = "Room ended";
+          joinModalRoomName.textContent = "Room unavailable";
+          joinModalMeta.textContent = "This room link is invalid or the call has already ended.";
+          joinPinSection.classList.add("is-hidden");
+          setJoinModalError("");
+          setJoinButtonLocked(true, "Join room");
+          return;
+        }
+      hideRoomJoinLoader();
+      clearActiveRoomSession();
+      if (err?.message === "INVALID_PIN") {
+        hideRejoinRoomBanner(true);
+        openSharedRoomInvite(savedSession.roomId, profile);
+      } else if (err?.message === "ROOM_FULL") {
+        showToast("This room is full (maximum 16 people).");
+      } else {
+        console.error("Rejoin room error:", err);
+        showToast("Unable to rejoin the call right now. Please try again.");
+      }
+    }
+  }
+
+  const rejoinRoomBtnEl = document.getElementById("rejoinRoomBtn");
+  const dismissRejoinBtnEl = document.getElementById("dismissRejoinBtn");
+
+  if (rejoinRoomBtnEl) {
+    rejoinRoomBtnEl.addEventListener("click", () => {
+      const saved =
+        currentLeftRoomSession ||
+        readRoomSession(TF_LEFT_ROOM_KEY, auth.currentUser?.uid);
+      if (!saved) {
+        hideRejoinRoomBanner(true);
+        return;
+      }
+      rejoinSavedRoom(saved, activeUserProfile, { isReload: false });
+    });
+  }
+
+  if (dismissRejoinBtnEl) {
+    dismissRejoinBtnEl.addEventListener("click", () => {
+      hideRejoinRoomBanner(true);
+    });
+  }
+
+  // Enter room now -> connect WebRTC, save active session & mount React Room view
   enterRoomBtn.addEventListener("click", () => {
     const created = window.__tfActiveCreatedRoom;
-    if (created && !window.TFWebRTC?.getSessionState().connected) {
-      joinSecureRoom({
-        roomId: created.roomId,
-        pin: created.pin,
-        profile: activeUserProfile,
-      }).catch((err) => {
-        console.error("Host WebRTC connect error:", err);
-        showToast("Could not connect to the room.");
+    if (created?.isScheduled && created?.scheduledAt && Date.now() < Number(created.scheduledAt)) {
+      openScheduleWaitModal({
+        roomName: created.roomName,
+        scheduledAt: created.scheduledAt,
+        isHost: true,
+        onReady: () => enterRoomBtn.click(),
       });
+      return;
     }
+
+    hideRejoinRoomBanner(true);
 
     const roomPayload = {
       roomId: created?.roomId || "",
@@ -417,6 +1031,34 @@ function initHomePage() {
           : true,
       isHost: true,
     };
+
+    if (created && !window.TFWebRTC?.getSessionState().connected) {
+      joinSecureRoom({
+        roomId: created.roomId,
+        pin: created.pin,
+        profile: activeUserProfile,
+      })
+        .then((rtcState) => {
+          if (auth.currentUser) {
+            saveActiveRoomSession({
+              uid: auth.currentUser.uid,
+              roomId: created.roomId,
+              roomName: created.roomName,
+              hostName: activeUserProfile.username || "Host",
+              mode: created.callMode,
+              roomUrl: created.roomUrl,
+              requirePasscode: created.requirePasscode,
+              allowMemberChat: created.allowMemberChat,
+              isHost: true,
+              pinProof: rtcState.pinProof || "",
+            });
+          }
+        })
+        .catch((err) => {
+          console.error("Host WebRTC connect error:", err);
+          showToast("Could not connect to the room.");
+        });
+    }
 
     if (lobbyWrapper) {
       lobbyWrapper.style.display = "none";
@@ -535,6 +1177,17 @@ function initHomePage() {
         closeCallRatingModal();
         showToast("Thank you for rating your call!");
       } catch (err) {
+        if (err.message === "ROOM_NOT_FOUND") {
+          keepButtonLocked = true;
+          pendingInviteRoom = null;
+          if (joinModalCapacity) joinModalCapacity.textContent = "Room ended";
+          joinModalRoomName.textContent = "Room unavailable";
+          joinModalMeta.textContent = "This room link is invalid or the call has already ended.";
+          joinPinSection.classList.add("is-hidden");
+          setJoinModalError("");
+          setJoinButtonLocked(true, "Join room");
+          return;
+        }
         if (err?.message === "ALREADY_RATED") {
           closeCallRatingModal();
           showToast("Your rating for this call was already saved.");
@@ -551,6 +1204,9 @@ function initHomePage() {
   // Restore clean home.html create page, strip join URL, and show 5-star rating popup
   window.addEventListener("tf:leave-room", (event) => {
     const detail = event.detail || {};
+    const currentUid = auth.currentUser?.uid;
+    const previousActive = readRoomSession(TF_ACTIVE_ROOM_KEY, currentUid);
+    clearActiveRoomSession();
     window.TFWebRTC?.leaveSecureRoom?.();
 
     // Ensure browser URL stays clean on home.html (never leaves ?room=... in the bar)
@@ -558,6 +1214,19 @@ function initHomePage() {
     sessionStorage.removeItem("tfPendingRoomId");
     window.__tfInvitePrompted = false;
     window.__tfActiveCreatedRoom = null;
+
+    // If a member left voluntarily while the host did not end the call, show Rejoin UI
+    if (
+      !detail.wasHost &&
+      !detail.endedByHost &&
+      previousActive &&
+      (!detail.roomId || previousActive.roomId === detail.roomId)
+    ) {
+      saveLeftRoomSession(previousActive);
+      showRejoinRoomBanner(previousActive);
+    } else {
+      hideRejoinRoomBanner(true);
+    }
 
     if (joinRoomModal) {
       joinRoomModal.classList.remove("is-visible");
@@ -685,10 +1354,41 @@ function initHomePage() {
     });
   }
 
+  function showRoomJoinLoader(
+    title = "Preparing your room...",
+    subtitle = "Checking room details, please wait."
+  ) {
+    const loader = document.getElementById("roomJoinLoader");
+    if (!loader) return;
+    const titleEl = loader.querySelector(".room-join-loader-title");
+    const subEl = loader.querySelector(".room-join-loader-sub");
+    if (titleEl) titleEl.textContent = title;
+    if (subEl) subEl.textContent = subtitle;
+    loader.classList.add("is-visible");
+    loader.setAttribute("aria-hidden", "false");
+  }
+
+  function hideRoomJoinLoader() {
+    const loader = document.getElementById("roomJoinLoader");
+    if (!loader) return;
+    loader.classList.remove("is-visible");
+    loader.setAttribute("aria-hidden", "true");
+  }
+
   // Instant paint from cached profile while Firebase verifies session
   try {
     const cached = JSON.parse(localStorage.getItem("tfUserProfile") || "null");
-    if (cached) applyUserProfileUI(cached);
+    if (cached) {
+      applyUserProfileUI(cached);
+      if (new URLSearchParams(window.location.search).get("room")) {
+        showRoomJoinLoader();
+      } else if (sessionStorage.getItem(TF_ACTIVE_ROOM_KEY)) {
+        showRoomJoinLoader(
+          "Rejoining your room...",
+          "Restoring your call connection, please wait."
+        );
+      }
+    }
   } catch {
     // Ignore invalid cache
   }
@@ -725,6 +1425,8 @@ function initHomePage() {
         if (activeUserProfile.email || activeUserProfile.photoURL) {
           localStorage.setItem("tfLastUserProfile", JSON.stringify(activeUserProfile));
         }
+        clearActiveRoomSession();
+        hideRejoinRoomBanner(true);
         await signOut(auth);
         localStorage.removeItem("tfUserProfile");
         showToast("Logged out successfully.");
@@ -741,6 +1443,7 @@ function initHomePage() {
   onAuthStateChanged(auth, async (user) => {
     const invitedRoomId = new URLSearchParams(window.location.search).get("room");
     if (!user) {
+      hideRoomJoinLoader();
       if (invitedRoomId) {
         sessionStorage.setItem("tfPendingRoomId", invitedRoomId);
       }
@@ -785,10 +1488,25 @@ function initHomePage() {
     localStorage.setItem("tfUserProfile", JSON.stringify(profile));
     localStorage.setItem("tfLastUserProfile", JSON.stringify(profile));
     applyUserProfileUI(profile);
+    restoreSavedHostReminders(user.uid);
 
     if (invitedRoomId && !window.__tfInvitePrompted) {
       window.__tfInvitePrompted = true;
       openSharedRoomInvite(invitedRoomId, profile);
+      return;
+    }
+
+    const savedActiveRoom = readRoomSession(TF_ACTIVE_ROOM_KEY, user.uid);
+    if (savedActiveRoom && !window.__tfReloadRejoinAttempted) {
+      window.__tfReloadRejoinAttempted = true;
+      rejoinSavedRoom(savedActiveRoom, profile, { isReload: true });
+      return;
+    }
+
+    hideRoomJoinLoader();
+    const savedLeftRoom = readRoomSession(TF_LEFT_ROOM_KEY, user.uid);
+    if (savedLeftRoom) {
+      showRejoinRoomBanner(savedLeftRoom);
     }
   });
 
@@ -811,6 +1529,15 @@ function initHomePage() {
     joinModalError.classList.toggle("is-visible", Boolean(msg));
   }
 
+  function setJoinButtonLocked(locked, label = "Join room") {
+    if (!confirmJoinRoomBtn) return;
+    const isLocked = Boolean(locked);
+    confirmJoinRoomBtn.disabled = isLocked;
+    confirmJoinRoomBtn.classList.toggle("is-disabled", isLocked);
+    confirmJoinRoomBtn.setAttribute("aria-disabled", String(isLocked));
+    confirmJoinRoomBtn.textContent = label;
+  }
+
   function closeJoinModal() {
     if (!joinRoomModal) return;
     joinRoomModal.classList.remove("is-visible");
@@ -825,46 +1552,90 @@ function initHomePage() {
   async function openSharedRoomInvite(roomId, profile) {
     if (!joinRoomModal) return;
     setJoinModalError("");
-    joinRoomModal.classList.add("is-visible");
-    joinRoomModal.setAttribute("aria-hidden", "false");
+    showRoomJoinLoader();
 
     try {
-      const info = await getSecureRoomInfo(roomId);
+      const [info] = await Promise.all([
+        getSecureRoomInfo(roomId),
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+      ]);
+
       if (!info.exists) {
+        pendingInviteRoom = null;
+        if (joinModalCapacity) joinModalCapacity.textContent = "Room ended";
         joinModalRoomName.textContent = "Room unavailable";
         joinModalMeta.textContent = "This room link is invalid or the call has already ended.";
         joinPinSection.classList.add("is-hidden");
-        confirmJoinRoomBtn.disabled = true;
+        setJoinButtonLocked(true, "Join room");
+      } else if (
+        info.room.isScheduled &&
+        info.room.scheduledAt &&
+        Date.now() < Number(info.room.scheduledAt)
+      ) {
+        hideRoomJoinLoader();
+        openScheduleWaitModal({
+          roomName: info.room.roomName,
+          scheduledAt: info.room.scheduledAt,
+          isHost: info.room.hostUid === auth.currentUser?.uid,
+          onReady: () => openSharedRoomInvite(roomId, profile),
+        });
         return;
+      } else {
+        pendingInviteRoom = { roomId, ...info.room, profile };
+        joinModalRoomName.textContent = info.room.roomName;
+        joinModalCapacity.textContent = `${info.participantCount} / ${info.room.maxMembers || 16} members`;
+        const chatModeLabel =
+          info.room.allowMemberChat === false ? " · Host-only chat" : "";
+        joinModalMeta.textContent = `Host: ${info.room.hostName} · ${
+          info.room.callMode === "voice" ? "Voice only" : "Video & voice"
+        }${chatModeLabel}`;
+        joinPinSection.classList.toggle("is-hidden", !info.room.requirePasscode);
+
+        if (info.isFull) {
+          setJoinModalError("This room is full (maximum 16 people).");
+          setJoinButtonLocked(true, "Join room");
+        } else {
+          setJoinButtonLocked(false, "Join room");
+        }
       }
 
-      pendingInviteRoom = { roomId, ...info.room, profile };
-      joinModalRoomName.textContent = info.room.roomName;
-      joinModalCapacity.textContent = `${info.participantCount} / ${info.room.maxMembers || 16} members`;
-      const chatModeLabel =
-        info.room.allowMemberChat === false ? " · Host-only chat" : "";
-      joinModalMeta.textContent = `Host: ${info.room.hostName} · ${
-        info.room.callMode === "voice" ? "Voice only" : "Video & voice"
-      }${chatModeLabel}`;
-      joinPinSection.classList.toggle("is-hidden", !info.room.requirePasscode);
+      hideRoomJoinLoader();
+      joinRoomModal.classList.add("is-visible");
+      joinRoomModal.setAttribute("aria-hidden", "false");
 
-      if (info.isFull) {
-        setJoinModalError("This room is full (maximum 16 people).");
-        confirmJoinRoomBtn.disabled = true;
-      } else {
-        confirmJoinRoomBtn.disabled = false;
-        if (info.room.requirePasscode && joinPinInput) joinPinInput.focus();
+      if (info.exists && !info.isFull && info.room.requirePasscode && joinPinInput) {
+        setTimeout(() => joinPinInput.focus(), 80);
       }
     } catch (err) {
+        if (err.message === "ROOM_NOT_FOUND") {
+          keepButtonLocked = true;
+          pendingInviteRoom = null;
+          if (joinModalCapacity) joinModalCapacity.textContent = "Room ended";
+          joinModalRoomName.textContent = "Room unavailable";
+          joinModalMeta.textContent = "This room link is invalid or the call has already ended.";
+          joinPinSection.classList.add("is-hidden");
+          setJoinModalError("");
+          setJoinButtonLocked(true, "Join room");
+          return;
+        }
       console.error("Load invite room error:", err);
+      hideRoomJoinLoader();
+      pendingInviteRoom = null;
+      if (joinModalCapacity) joinModalCapacity.textContent = "Unavailable";
+      joinModalRoomName.textContent = "Room unavailable";
+      joinModalMeta.textContent = "Unable to load room details right now.";
+      joinPinSection.classList.add("is-hidden");
+      setJoinButtonLocked(true, "Join room");
       setJoinModalError("Unable to open this room right now. Please try again.");
+      joinRoomModal.classList.add("is-visible");
+      joinRoomModal.setAttribute("aria-hidden", "false");
     }
   }
 
   if (joinRoomForm) {
     joinRoomForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (!pendingInviteRoom) return;
+      if (!pendingInviteRoom || confirmJoinRoomBtn?.disabled) return;
 
       const enteredPin = joinPinInput ? joinPinInput.value.trim() : "";
       if (pendingInviteRoom.requirePasscode && enteredPin.length !== 4) {
@@ -873,26 +1644,42 @@ function initHomePage() {
         return;
       }
 
+      let keepButtonLocked = false;
       setJoinModalError("");
-      confirmJoinRoomBtn.disabled = true;
-      confirmJoinRoomBtn.textContent = "Joining room...";
+      setJoinButtonLocked(true, "Joining room...");
 
       try {
-        await joinSecureRoom({
+        const rtcState = await joinSecureRoom({
           roomId: pendingInviteRoom.roomId,
           pin: enteredPin,
           profile: pendingInviteRoom.profile,
         });
 
+        const inviteUrlForRoom = window.location.href;
+        if (auth.currentUser) {
+          saveActiveRoomSession({
+            uid: auth.currentUser.uid,
+            roomId: pendingInviteRoom.roomId,
+            roomName: pendingInviteRoom.roomName,
+            hostName: pendingInviteRoom.hostName || "Host",
+            mode: pendingInviteRoom.callMode || "video",
+            roomUrl: inviteUrlForRoom,
+            requirePasscode: Boolean(pendingInviteRoom.requirePasscode),
+            allowMemberChat: pendingInviteRoom.allowMemberChat !== false,
+            isHost: pendingInviteRoom.hostUid === auth.currentUser.uid,
+            pinProof: rtcState.pinProof || "",
+          });
+        }
+        hideRejoinRoomBanner(true);
+
         joinRoomModal.classList.remove("is-visible");
         joinRoomModal.setAttribute("aria-hidden", "true");
-       showToast(`Joined ${pendingInviteRoom.roomName}`);
+        showToast(`Joined ${pendingInviteRoom.roomName}`);
 
         if (lobbyWrapper) {
           lobbyWrapper.style.display = "none";
         }
 
-        const inviteUrlForRoom = window.location.href;
         window.history.replaceState({}, "", window.location.pathname);
         sessionStorage.removeItem("tfPendingRoomId");
 
@@ -911,7 +1698,27 @@ function initHomePage() {
           })
         );
       } catch (err) {
-        if (err.message === "INVALID_PIN") {
+        if (err.message === "ROOM_NOT_FOUND") {
+          keepButtonLocked = true;
+          pendingInviteRoom = null;
+          if (joinModalCapacity) joinModalCapacity.textContent = "Room ended";
+          joinModalRoomName.textContent = "Room unavailable";
+          joinModalMeta.textContent = "This room link is invalid or the call has already ended.";
+          joinPinSection.classList.add("is-hidden");
+          setJoinModalError("");
+          setJoinButtonLocked(true, "Join room");
+          return;
+        }
+        if (err.message === "ROOM_NOT_STARTED") {
+          joinRoomModal.classList.remove("is-visible");
+          joinRoomModal.setAttribute("aria-hidden", "true");
+          openScheduleWaitModal({
+            roomName: pendingInviteRoom.roomName,
+            scheduledAt: pendingInviteRoom.scheduledAt,
+            isHost: pendingInviteRoom.hostUid === auth.currentUser?.uid,
+            onReady: () => openSharedRoomInvite(pendingInviteRoom.roomId, pendingInviteRoom.profile),
+          });
+        } else if (err.message === "INVALID_PIN") {
           setJoinModalError("Wrong 4-digit password. Please try again.");
         } else if (err.message === "ROOM_FULL") {
           setJoinModalError("This room is full (maximum 16 people).");
@@ -920,8 +1727,9 @@ function initHomePage() {
           setJoinModalError("Unable to join the call. Please allow camera and microphone access.");
         }
       } finally {
-        confirmJoinRoomBtn.disabled = false;
-        confirmJoinRoomBtn.textContent = "Join room";
+        if (!keepButtonLocked) {
+          setJoinButtonLocked(false, "Join room");
+        }
       }
     });
   }

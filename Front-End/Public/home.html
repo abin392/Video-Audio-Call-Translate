@@ -93,6 +93,40 @@
       </div>
     </header>
 
+    <!-- Rejoin Left Room Banner (Visible only to members while host's room is still active) -->
+    <section
+      id="rejoinRoomBanner"
+      class="rejoin-banner"
+      aria-label="Rejoin active room"
+      aria-hidden="true"
+    >
+      <div class="rejoin-banner-left">
+        <div class="rejoin-banner-status">
+          <span class="status-dot"></span>
+          <span id="rejoinBannerBadge">Call still active</span>
+          <span id="rejoinBannerCapacity" class="rejoin-banner-capacity"></span>
+        </div>
+        <h2 id="rejoinBannerTitle" class="rejoin-banner-title">Active room</h2>
+        <p id="rejoinBannerMeta" class="rejoin-banner-meta">
+          The host is still in this call. You can rejoin anytime.
+        </p>
+      </div>
+
+      <div class="rejoin-banner-actions">
+        <button type="button" id="rejoinRoomBtn" class="btn-primary rejoin-banner-btn">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>
+            <polyline points="10 17 15 12 10 7"/>
+            <line x1="15" y1="12" x2="3" y2="12"/>
+          </svg>
+          <span>Rejoin call</span>
+        </button>
+        <button type="button" id="dismissRejoinBtn" class="rejoin-banner-dismiss" aria-label="Dismiss rejoin banner" title="Dismiss">
+          &times;
+        </button>
+      </div>
+    </section>
+
     <!-- Main Content Grid -->
     <main class="main-grid">
       <!-- Left Card: Create Room Form -->
@@ -235,6 +269,48 @@
             </label>
           </div>
 
+          <!-- Schedule Room Toggle & Date/Time Picker -->
+          <div class="schedule-room-card">
+            <div class="schedule-room-header">
+              <div class="schedule-room-left">
+                <span class="schedule-room-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                    <line x1="16" y1="2" x2="16" y2="6" />
+                    <line x1="8" y1="2" x2="8" y2="6" />
+                    <line x1="3" y1="10" x2="21" y2="10" />
+                    <path d="M12 14v3l2 1" />
+                  </svg>
+                </span>
+                <div class="schedule-room-copy">
+                  <div class="schedule-room-title">Schedule room</div>
+                  <div id="scheduleToggleSubtext" class="schedule-room-sub">
+                    Start instantly, or turn on to set a scheduled date &amp; time
+                  </div>
+                </div>
+              </div>
+
+              <label class="chat-access-switch" aria-label="Toggle schedule room">
+                <input type="checkbox" id="scheduleRoomToggle">
+                <span class="chat-access-slider"></span>
+              </label>
+            </div>
+
+            <div id="schedulePickerWrap" class="schedule-picker-wrap" aria-hidden="true">
+              <label for="scheduleDateTimeInput" class="schedule-picker-label">
+                Scheduled start date &amp; time
+              </label>
+              <input
+                type="datetime-local"
+                id="scheduleDateTimeInput"
+                class="schedule-datetime-input"
+              >
+              <p class="schedule-picker-hint">
+                You will receive a browser reminder 5 minutes before start time.
+              </p>
+            </div>
+          </div>
+
           <!-- Primary CTA Button -->
           <button type="submit" id="createRoomBtn" class="btn-primary">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -339,6 +415,38 @@
 
   <!-- React Room Page Mount Point -->
   <div id="roomRoot"></div>
+
+  <!-- SVG Room Join Loading Animation Overlay -->
+  <div
+    id="roomJoinLoader"
+    class="room-join-loader-overlay"
+    role="status"
+    aria-live="polite"
+    aria-hidden="true"
+  >
+    <div class="room-join-loader-card">
+      <div class="room-join-svg-wrap" aria-hidden="true">
+        <svg class="room-join-svg" viewBox="0 0 96 96" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <circle class="room-join-pulse" cx="48" cy="48" r="30" stroke="#15c38a" stroke-width="1.5" />
+          <circle class="room-join-orbit" cx="48" cy="48" r="38" stroke="#15c38a" stroke-width="1.5" stroke-dasharray="5 7" />
+          <circle class="room-join-arc" cx="48" cy="48" r="31" stroke="#15c38a" stroke-width="3" stroke-linecap="round" stroke-dasharray="62 140" />
+          <g class="room-join-core">
+            <rect x="33" y="37" width="20" height="22" rx="5" fill="rgba(21, 195, 138, 0.14)" stroke="#15c38a" stroke-width="2" />
+            <path d="M53 45L63 39.5V56.5L53 51V45Z" fill="rgba(21, 195, 138, 0.22)" stroke="#15c38a" stroke-width="2" stroke-linejoin="round" />
+          </g>
+        </svg>
+      </div>
+
+      <h3 class="room-join-loader-title">Preparing your room...</h3>
+      <p class="room-join-loader-sub">Checking room details, please wait.</p>
+
+      <div class="room-join-loader-dots" aria-hidden="true">
+        <span></span>
+        <span></span>
+        <span></span>
+      </div>
+    </div>
+  </div>
 
   <!-- Toast Notification -->
   <!-- Secure Room Link Join Modal (Shown only when opening a shared ?room=... URL) -->
@@ -446,6 +554,66 @@
         </button>
       </div>
     </div>
+  </div>
+
+  <!-- Scheduled Room Wait Popup (Shown if entering before scheduled start time) -->
+  <div
+    id="scheduleWaitModal"
+    class="schedule-modal-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-hidden="true"
+    aria-labelledby="scheduleModalTitle"
+  >
+    <div class="schedule-modal-card">
+      <div class="schedule-modal-top">
+        <span class="schedule-modal-pill">
+          <span class="status-dot"></span>
+          <span id="scheduleModalBadge">Scheduled room</span>
+        </span>
+        <button type="button" id="closeScheduleModalBtn" class="schedule-modal-close" aria-label="Close popup">&times;</button>
+      </div>
+
+      <div class="schedule-modal-logo-wrap">
+        <img src="img/TF logo.png" alt="TF Logo" class="schedule-modal-logo">
+      </div>
+
+      <h3 id="scheduleModalTitle" class="schedule-modal-title">Room scheduled</h3>
+      <p id="scheduleModalMessage" class="schedule-modal-message">
+        This room has not started yet. Please join at the scheduled time.
+      </p>
+
+      <div class="schedule-modal-time-box">
+        <span class="schedule-time-kicker">Scheduled start time</span>
+        <strong id="scheduleModalDateTime" class="schedule-time-value">--</strong>
+        <span id="scheduleModalCountdown" class="schedule-countdown-pill">Starts in --:--:--</span>
+      </div>
+
+      <div class="schedule-modal-actions">
+        <button type="button" id="scheduleModalDismissBtn" class="btn-secondary schedule-modal-btn">
+          Close
+        </button>
+        <button type="button" id="scheduleModalEnterBtn" class="btn-primary schedule-modal-btn" disabled>
+          Not started yet
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Host 5-Minute In-Page Reminder Banner (Fallback + Visual Companion to Browser Notification) -->
+  <div
+    id="hostReminderBanner"
+    class="host-reminder-toast"
+    role="alert"
+    aria-live="assertive"
+    aria-hidden="true"
+  >
+    <img src="img/TF logo.png" alt="TF Logo" class="host-reminder-logo">
+    <div class="host-reminder-body">
+      <p id="hostReminderTitle" class="host-reminder-title">Room starting in 5 minutes</p>
+      <p id="hostReminderText" class="host-reminder-text"></p>
+    </div>
+    <button type="button" id="closeHostReminderBtn" class="host-reminder-close" aria-label="Dismiss reminder">&times;</button>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

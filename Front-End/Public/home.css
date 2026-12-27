@@ -1565,3 +1565,616 @@ body {
   opacity: 0.45;
   cursor: not-allowed;
 }
+/* SVG Room Join Loading Animation Overlay */
+.room-join-loader-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: rgba(7, 8, 12, 0.86);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.24s ease, visibility 0.24s ease;
+  z-index: 165;
+}
+
+.room-join-loader-overlay.is-visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.room-join-loader-card {
+  width: 100%;
+  max-width: 360px;
+  background: radial-gradient(circle at 50% 0%, rgba(21, 195, 138, 0.16), transparent 62%), #12141b;
+  border: 1px solid #262a36;
+  border-radius: 20px;
+  padding: 28px 24px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  text-align: center;
+}
+
+.room-join-svg-wrap {
+  width: 92px;
+  height: 92px;
+  margin: 0 auto 14px;
+}
+
+.room-join-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.room-join-orbit {
+  opacity: 0.35;
+  transform-origin: 48px 48px;
+  animation: roomJoinSpinReverse 10s linear infinite;
+}
+
+.room-join-arc {
+  transform-origin: 48px 48px;
+  animation: roomJoinSpin 1.25s cubic-bezier(0.55, 0.15, 0.45, 0.85) infinite;
+}
+
+.room-join-pulse {
+  transform-origin: 48px 48px;
+  animation: roomJoinPulse 1.8s ease-out infinite;
+}
+
+.room-join-core {
+  transform-origin: 48px 48px;
+  animation: roomJoinFloat 1.8s ease-in-out infinite;
+}
+
+.room-join-loader-title {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
+.room-join-loader-sub {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin-bottom: 16px;
+}
+
+.room-join-loader-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.room-join-loader-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--accent);
+  animation: roomJoinDot 1.2s ease-in-out infinite;
+}
+
+.room-join-loader-dots span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.room-join-loader-dots span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes roomJoinSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes roomJoinSpinReverse {
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+@keyframes roomJoinPulse {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1.32);
+    opacity: 0;
+  }
+}
+
+@keyframes roomJoinFloat {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+@keyframes roomJoinDot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.28;
+    transform: scale(0.8);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+/* Member Rejoin Active Call Banner */
+.rejoin-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  max-width: 680px;
+  margin: 0 auto 24px;
+  padding: 16px 20px;
+  border-radius: 16px;
+  background: radial-gradient(circle at 0% 50%, rgba(21, 195, 138, 0.12), transparent 55%), var(--bg-card);
+  border: 1px solid var(--accent-border);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+}
+
+.rejoin-banner.is-visible {
+  display: flex;
+  animation: rejoinBannerIn 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.rejoin-banner-left {
+  min-width: 0;
+  flex: 1;
+}
+
+.rejoin-banner-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+
+.rejoin-banner-capacity {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.rejoin-banner-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rejoin-banner-meta {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.rejoin-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.rejoin-banner-btn {
+  width: auto;
+  height: 40px;
+  padding: 0 16px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.rejoin-banner-dismiss {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.18s ease, color 0.18s ease;
+}
+
+.rejoin-banner-dismiss:hover {
+  background-color: var(--bg-elevated-hover);
+  color: var(--text-primary);
+}
+
+@keyframes rejoinBannerIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 600px) {
+  .rejoin-banner {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 14px 16px;
+    gap: 12px;
+  }
+
+  .rejoin-banner-actions {
+    width: 100%;
+  }
+
+  .rejoin-banner-btn {
+    flex: 1;
+  }
+}
+/* Schedule Room Form Card */
+.schedule-room-card {
+  display: flex;
+  flex-direction: column;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.schedule-room-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+}
+
+.schedule-room-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.schedule-room-icon {
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.schedule-room-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.schedule-room-copy {
+  min-width: 0;
+}
+
+.schedule-room-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.schedule-room-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+.schedule-picker-wrap {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.schedule-picker-wrap.is-open {
+  display: flex;
+}
+
+.schedule-picker-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.schedule-datetime-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  color-scheme: dark;
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  outline: none;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.schedule-datetime-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(21, 195, 138, 0.14);
+}
+
+.schedule-picker-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* Scheduled Room Gate Popup */
+.schedule-modal-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: rgba(7, 8, 12, 0.82);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.22s ease, visibility 0.22s ease;
+  z-index: 168;
+}
+
+.schedule-modal-overlay.is-visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.schedule-modal-card {
+  width: 100%;
+  max-width: 410px;
+  background: radial-gradient(circle at 50% 0%, rgba(21, 195, 138, 0.14), transparent 60%), #12141b;
+  border: 1px solid #262a36;
+  border-radius: 20px;
+  padding: 24px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  text-align: center;
+}
+
+.schedule-modal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.schedule-modal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background-color: rgba(21, 195, 138, 0.12);
+  border: 1px solid rgba(21, 195, 138, 0.35);
+  color: #15c38a;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.schedule-modal-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid #262a36;
+  background: #191c24;
+  color: #9aa0af;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.schedule-modal-logo-wrap {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 12px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--accent-border);
+  box-shadow: 0 8px 22px rgba(21, 195, 138, 0.18);
+}
+
+.schedule-modal-logo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.schedule-modal-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
+.schedule-modal-message {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin-bottom: 16px;
+  line-height: 1.45;
+}
+
+.schedule-modal-time-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 14px;
+  margin-bottom: 18px;
+  border-radius: 14px;
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.schedule-time-kicker {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.schedule-time-value {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.schedule-countdown-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.schedule-modal-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr;
+  gap: 10px;
+}
+
+.schedule-modal-btn {
+  height: 44px;
+}
+
+.schedule-modal-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Host 5-Minute In-Page Reminder Banner */
+.host-reminder-toast {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  width: min(360px, calc(100vw - 24px));
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: radial-gradient(circle at 0% 50%, rgba(21, 195, 138, 0.16), transparent 60%), #141720;
+  border: 1px solid var(--accent-border);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.58);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-12px);
+  pointer-events: none;
+  transition: opacity 0.24s ease, transform 0.24s ease, visibility 0.24s ease;
+  z-index: 180;
+}
+
+.host-reminder-toast.is-visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.host-reminder-logo {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid var(--accent-border);
+  flex-shrink: 0;
+}
+
+.host-reminder-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.host-reminder-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.host-reminder-text {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  line-height: 1.4;
+}
+
+.host-reminder-close {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 16px;
+  line-height: 1;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+/* Non-Clickable Disabled State for Unavailable Room Join Button */
+.join-submit-btn:disabled,
+.join-submit-btn.is-disabled {
+  background-color: #242836;
+  color: #7c8396;
+  border: 1px solid #2e3240;
+  opacity: 0.72;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+.join-submit-btn:disabled:hover,
+.join-submit-btn:disabled:active,
+.join-submit-btn.is-disabled:hover,
+.join-submit-btn.is-disabled:active {
+  background-color: #242836;
+  color: #7c8396;
+  transform: none;
+}

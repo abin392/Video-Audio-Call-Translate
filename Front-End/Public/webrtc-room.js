@@ -63,6 +63,8 @@ export async function createSecureRoom({
   callMode = "video",
   requirePasscode = true,
   allowMemberChat = true,
+  isScheduled = false,
+  scheduledAt = null,
   pin = "",
   hostName = "",
 }) {
@@ -73,6 +75,10 @@ export async function createSecureRoom({
   const slug = slugifyRoomName(cleanName);
   const roomId = `${slug}-${generateSecureToken(4)}`;
   const normalizedPin = String(pin || "").trim();
+  const parsedSchedule =
+    isScheduled && scheduledAt && Number.isFinite(Number(scheduledAt))
+      ? Number(scheduledAt)
+      : null;
 
   await setDoc(doc(db, "rooms", roomId), {
     roomId,
@@ -81,6 +87,8 @@ export async function createSecureRoom({
     callMode: callMode === "voice" ? "voice" : "video",
     requirePasscode: Boolean(requirePasscode),
     allowMemberChat: Boolean(allowMemberChat),
+    isScheduled: Boolean(parsedSchedule),
+    scheduledAt: parsedSchedule,
     maxMembers: MAX_ROOM_MEMBERS,
     hostUid: user.uid,
     hostName: hostName || user.displayName || user.email || "TF Host",
@@ -104,6 +112,8 @@ export async function createSecureRoom({
     callMode: callMode === "voice" ? "voice" : "video",
     requirePasscode: Boolean(requirePasscode),
     allowMemberChat: Boolean(allowMemberChat),
+    isScheduled: Boolean(parsedSchedule),
+    scheduledAt: parsedSchedule,
     pin: normalizedPin,
     maxMembers: MAX_ROOM_MEMBERS,
   };
@@ -134,6 +144,7 @@ const session = {
   roomId: null,
   roomData: null,
   myUid: null,
+  pinProof: "",
   localStream: null,
   audioEnabled: true,
   videoEnabled: true,
@@ -164,6 +175,7 @@ export function getSessionState() {
     roomId: session.roomId,
     roomData: session.roomData,
     myUid: session.myUid,
+    pinProof: session.pinProof,
     localStream: session.localStream,
     audioEnabled: session.audioEnabled,
     videoEnabled: session.videoEnabled,
@@ -412,7 +424,12 @@ async function acquireLocalMedia(callMode) {
   }
 }
 
-export async function joinSecureRoom({ roomId, pin = "", profile = {} }) {
+export async function joinSecureRoom({
+  roomId,
+  pin = "",
+  pinProof: providedPinProof = "",
+  profile = {},
+}) {
   const user = auth.currentUser;
   if (!user) throw new Error("AUTH_REQUIRED");
 
@@ -425,12 +442,28 @@ export async function joinSecureRoom({ roomId, pin = "", profile = {} }) {
   if (info.isFull) {
     throw new Error("ROOM_FULL");
   }
+  if (
+    info.room?.isScheduled &&
+    info.room?.scheduledAt &&
+    Date.now() < Number(info.room.scheduledAt)
+  ) {
+    throw new Error("ROOM_NOT_STARTED");
+  }
 
   const requirePasscode = Boolean(info.room.requirePasscode);
-  const pinProof = requirePasscode ? await hashRoomPin(roomId, pin) : "";
+  const pinProof = requirePasscode
+    ? providedPinProof || (await hashRoomPin(roomId, pin))
+    : "";
 
+  const isVoiceOnly = info.room.callMode === "voice";
   const localStream = await acquireLocalMedia(info.room.callMode);
-  const hasVideoTrack = localStream.getVideoTracks().length > 0;
+  if (isVoiceOnly) {
+    localStream.getVideoTracks().forEach((track) => {
+      track.stop();
+      localStream.removeTrack(track);
+    });
+  }
+  const hasVideoTrack = !isVoiceOnly && localStream.getVideoTracks().length > 0;
   const hasAudioTrack = localStream.getAudioTracks().length > 0;
 
   try {
@@ -440,6 +473,7 @@ export async function joinSecureRoom({ roomId, pin = "", profile = {} }) {
       email: profile.email || user.email || "",
       photoURL: profile.photoURL || user.photoURL || "",
       pinProof,
+      sessionNonce: generateSecureToken(4),
       audioEnabled: hasAudioTrack,
       videoEnabled: hasVideoTrack,
       joinedAt: serverTimestamp(),
@@ -455,6 +489,7 @@ export async function joinSecureRoom({ roomId, pin = "", profile = {} }) {
   session.roomId = roomId;
   session.roomData = info.room;
   session.myUid = user.uid;
+  session.pinProof = pinProof;
   session.localStream = localStream;
   session.audioEnabled = hasAudioTrack;
   session.videoEnabled = hasVideoTrack;
@@ -478,6 +513,16 @@ export async function joinSecureRoom({ roomId, pin = "", profile = {} }) {
       activeIds.add(uid);
 
       const peerInfo = docSnap.data();
+      const existingPeer = session.peers.get(uid);
+      if (
+        existingPeer &&
+        existingPeer.info?.sessionNonce &&
+        peerInfo.sessionNonce &&
+        existingPeer.info.sessionNonce !== peerInfo.sessionNonce
+      ) {
+        closePeer(uid);
+      }
+
       const entry = getOrCreatePeer(uid, peerInfo);
 
       // Deterministic initiator rule prevents simultaneous offer collisions
@@ -530,6 +575,11 @@ export async function toggleLocalAudio(forceState) {
 }
 
 export async function toggleLocalVideo(forceState) {
+  if (session.roomData?.callMode === "voice") {
+    session.videoEnabled = false;
+    notifyListeners();
+    return false;
+  }
   if (!session.localStream) return false;
   const tracks = session.localStream.getVideoTracks();
   const next = typeof forceState === "boolean" ? forceState : !session.videoEnabled;
@@ -575,6 +625,7 @@ export async function leaveSecureRoom() {
   session.roomId = null;
   session.roomData = null;
   session.myUid = null;
+  session.pinProof = "";
   session.chatMessages = [];
 
   if (prevRoomId && prevUid) {
@@ -787,6 +838,57 @@ export async function endRoomForAll() {
   }
 }
 
+export function watchRoomActiveStatus(roomId, onChange) {
+  if (!roomId || typeof onChange !== "function") return () => {};
+
+  let latestRoom = null;
+  let latestActive = true;
+  let participantCount = 0;
+
+  const emit = () => {
+    const maxMembers = latestRoom?.maxMembers || MAX_ROOM_MEMBERS;
+    onChange({
+      active: latestActive,
+      room: latestRoom,
+      participantCount,
+      maxMembers,
+      isFull: participantCount >= maxMembers,
+    });
+  };
+
+  const unsubRoom = onSnapshot(
+    doc(db, "rooms", roomId),
+    (snap) => {
+      if (!snap.exists() || snap.data()?.active === false) {
+        latestActive = false;
+        latestRoom = null;
+      } else {
+        latestActive = true;
+        latestRoom = snap.data();
+      }
+      emit();
+    },
+    () => {
+      latestActive = false;
+      emit();
+    }
+  );
+
+  const unsubParticipants = onSnapshot(
+    collection(db, "rooms", roomId, "participants"),
+    (snap) => {
+      participantCount = snap.size;
+      emit();
+    },
+    () => {}
+  );
+
+  return () => {
+    unsubRoom();
+    unsubParticipants();
+  };
+}
+
 // Expose globally so both home.js and Babel/React room.js can use it seamlessly
 window.TFWebRTC = {
   MAX_ROOM_MEMBERS,
@@ -797,6 +899,7 @@ window.TFWebRTC = {
   leaveSecureRoom,
   endRoomForAll,
   submitCallRating,
+  watchRoomActiveStatus,
   toggleLocalAudio,
   toggleLocalVideo,
   sendRoomChatMessage,
