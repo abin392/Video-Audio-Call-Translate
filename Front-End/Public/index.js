@@ -1,4 +1,4 @@
-import { auth, db } from "./firebase-config.js";
+import { auth, db, loadPublicEmailConfig } from "./firebase-config.js";
 import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
@@ -21,9 +21,9 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 const EMAILJS_CONFIG = {
-  publicKey: "DznTtA5gtTvhYC3wC",
-  serviceId: "service_zwbzsqb",
-  templateId: "template_mgivxgj",
+  publicKey: "",
+  serviceId: "",
+  templateId: "",
 };
 
 function formatOtpCountdown(totalSeconds) {
@@ -243,9 +243,7 @@ function initAuthPage() {
   let isEmailOtpVerified = false;
   let isAuthActionInProgress = false;
 
-  if (window.emailjs && EMAILJS_CONFIG.publicKey !== "YOUR_EMAILJS_PUBLIC_KEY") {
-    window.emailjs.init({ publicKey: EMAILJS_CONFIG.publicKey });
-  }
+  loadPublicEmailConfig().catch(() => {});
 
   function getLastUserProfile() {
     try {
@@ -505,13 +503,8 @@ function initAuthPage() {
       return;
     }
 
-    if (
-      !window.emailjs ||
-      EMAILJS_CONFIG.publicKey === "YOUR_EMAILJS_PUBLIC_KEY" ||
-      EMAILJS_CONFIG.serviceId === "YOUR_EMAILJS_SERVICE_ID" ||
-      EMAILJS_CONFIG.templateId === "YOUR_EMAILJS_TEMPLATE_ID"
-    ) {
-      showToast("Add your EmailJS Public Key, Service ID, and Template ID in index.js.");
+    if (!window.emailjs) {
+      showToast("Email service is still loading. Please try again.");
       return;
     }
 
@@ -520,6 +513,14 @@ function initAuthPage() {
     sendEmailOtpBtn.textContent = "Checking...";
 
     try {
+      const emailCfg = await loadPublicEmailConfig();
+      if (!emailCfg.publicKey || !emailCfg.serviceId || !emailCfg.templateId) {
+        sendEmailOtpBtn.disabled = false;
+        sendEmailOtpBtn.textContent = originalLabel === "Checking..." ? "Send OTP" : originalLabel;
+        showToast("EmailJS config missing in Firestore (appConfig/publicEmail).");
+        return;
+      }
+
       const alreadyRegistered = await isEmailRegisteredInDb(emailValue);
       if (alreadyRegistered) {
         sendEmailOtpBtn.disabled = false;
@@ -535,18 +536,20 @@ function initAuthPage() {
 
       const otpCode = String(Math.floor(100000 + Math.random() * 900000));
       const recipientName = fullNameInput.value.trim() || emailValue.split("@")[0];
+      const logoUrl =
+        emailCfg.logoUrl || new URL("img/TF logo.png", window.location.href).href;
 
       await window.emailjs.send(
-        EMAILJS_CONFIG.serviceId,
-        EMAILJS_CONFIG.templateId,
+        emailCfg.serviceId,
+        emailCfg.templateId,
         {
           to_email: emailValue,
           to_name: recipientName,
           otp_code: otpCode,
-          logo_url: EMAILJS_CONFIG.logoUrl,
+          logo_url: logoUrl,
           expiry_minutes: "1",
         },
-        { publicKey: EMAILJS_CONFIG.publicKey }
+        { publicKey: emailCfg.publicKey }
       );
 
       generatedEmailOtp = otpCode;

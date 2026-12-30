@@ -16,6 +16,12 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 const MAX_ROOM_MEMBERS = 16;
+const SUPPORTED_TRANSLATION_LANGS = new Set(["en", "ta", "hi", "ml", "ja"]);
+
+function normalizeTranslationLang(lang) {
+  const code = String(lang || "en").toLowerCase();
+  return SUPPORTED_TRANSLATION_LANGS.has(code) ? code : "en";
+}
 
 const RTC_CONFIG = {
   iceServers: [
@@ -154,6 +160,7 @@ const session = {
   qualityTier: "high",
   translationEnabled: false,
   preferredLang: "en",
+  langUpdatedAt: 0,
   appliedLocalVideoTier: null,
   streamQuality: {
     tier: "high",
@@ -226,8 +233,22 @@ export function getSessionState() {
         networkMs:
           typeof entry.info?.networkMs === "number" ? entry.info.networkMs : null,
         streamQuality: entry.streamQuality || entry.info?.streamQuality || null,
-        translationEnabled: Boolean(entry.info?.translationEnabled),
-        preferredLang: entry.info?.preferredLang || "en",
+        translationEnabled: (() => {
+          const dcTs = Number(entry.langState?.updatedAt || 0);
+          const dbTs = Number(entry.info?.langUpdatedAt || 0);
+          if (typeof entry.langState?.translationEnabled === "boolean" && dcTs >= dbTs) {
+            return entry.langState.translationEnabled;
+          }
+          return Boolean(entry.info?.translationEnabled);
+        })(),
+        preferredLang: (() => {
+          const dcTs = Number(entry.langState?.updatedAt || 0);
+          const dbTs = Number(entry.info?.langUpdatedAt || 0);
+          if (entry.langState?.preferredLang && dcTs >= dbTs) {
+            return normalizeTranslationLang(entry.langState.preferredLang);
+          }
+          return normalizeTranslationLang(entry.info?.preferredLang || "en");
+        })(),
         stream: entry.stream || null,
         connectionState: connState,
       };
@@ -289,6 +310,8 @@ function setupPeerDataChannel(remoteUid, entry, channel) {
           type: "lang-pref",
           enabled: session.translationEnabled,
           lang: session.preferredLang,
+          updatedAt: session.langUpdatedAt || Date.now(),
+          replyRequested: true,
         })
       );
     } catch {
@@ -343,11 +366,42 @@ function setupPeerDataChannel(remoteUid, entry, channel) {
       if (data.type === "lang-pref") {
         const peerEntry = session.peers.get(remoteUid);
         if (peerEntry) {
-          peerEntry.info = {
-            ...(peerEntry.info || {}),
-            translationEnabled: Boolean(data.enabled),
-            preferredLang: data.lang === "ta" ? "ta" : "en",
-          };
+          const enabled = Boolean(data.enabled);
+          const preferredLang = normalizeTranslationLang(data.lang);
+          const incomingTs = Number(data.updatedAt) || Date.now();
+          const currentTs = Math.max(
+            Number(peerEntry.langState?.updatedAt || 0),
+            Number(peerEntry.info?.langUpdatedAt || 0)
+          );
+          if (incomingTs >= currentTs) {
+            peerEntry.langState = {
+              translationEnabled: enabled,
+              preferredLang,
+              updatedAt: incomingTs,
+            };
+            peerEntry.info = {
+              ...(peerEntry.info || {}),
+              translationEnabled: enabled,
+              preferredLang,
+              langUpdatedAt: incomingTs,
+            };
+          }
+          // Reply with our current toggle state so both Host and Member stay 100% synced
+          if (data.replyRequested && channel.readyState === "open") {
+            try {
+              channel.send(
+                JSON.stringify({
+                  type: "lang-pref",
+                  enabled: session.translationEnabled,
+                  lang: session.preferredLang,
+                  updatedAt: session.langUpdatedAt || Date.now(),
+                  replyRequested: false,
+                })
+              );
+            } catch {
+              // Ignore transient channel errors
+            }
+          }
           notifyListeners();
         }
         return;
@@ -512,6 +566,43 @@ async function handleIncomingSignal(signalDoc) {
   const payload = JSON.parse(data.payload);
 
   try {
+    if (data.type === "translated-speech") {
+      window.dispatchEvent(
+        new CustomEvent("tf-translated-speech", {
+          detail: {
+            ...payload,
+            fromUid,
+          },
+        })
+      );
+      return;
+    }
+
+    if (data.type === "lang-pref") {
+      const enabled = Boolean(payload?.enabled);
+      const preferredLang = normalizeTranslationLang(payload?.lang);
+      const incomingTs = Number(payload?.updatedAt) || Date.now();
+      const currentTs = Math.max(
+        Number(entry.langState?.updatedAt || 0),
+        Number(entry.info?.langUpdatedAt || 0)
+      );
+      if (incomingTs >= currentTs) {
+        entry.langState = {
+          translationEnabled: enabled,
+          preferredLang,
+          updatedAt: incomingTs,
+        };
+        entry.info = {
+          ...(entry.info || {}),
+          translationEnabled: enabled,
+          preferredLang,
+          langUpdatedAt: incomingTs,
+        };
+        notifyListeners();
+      }
+      return;
+    }
+
     if (data.type === "offer") {
       if (entry.pc.signalingState !== "stable") {
         await entry.pc.setLocalDescription({ type: "rollback" });
@@ -620,6 +711,9 @@ export async function joinSecureRoom({
       screenSharing: false,
       handRaised: false,
       networkStatus: "good",
+      translationEnabled: session.translationEnabled,
+      preferredLang: session.preferredLang,
+      langUpdatedAt: session.langUpdatedAt || Date.now(),
       joinedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -668,7 +762,26 @@ export async function joinSecureRoom({
       }
 
       const entry = getOrCreatePeer(uid, peerInfo);
-      entry.info = { ...(entry.info || {}), ...peerInfo };
+      const dbLangTs = Number(peerInfo.langUpdatedAt || 0);
+      const dcLangTs = Number(entry.langState?.updatedAt || 0);
+      if (typeof peerInfo.translationEnabled === "boolean" && dbLangTs >= dcLangTs) {
+        entry.langState = {
+          translationEnabled: peerInfo.translationEnabled,
+          preferredLang: normalizeTranslationLang(peerInfo.preferredLang || "en"),
+          updatedAt: dbLangTs || Date.now(),
+        };
+      }
+      entry.info = {
+        ...(entry.info || {}),
+        ...peerInfo,
+        ...(entry.langState && dcLangTs > dbLangTs
+          ? {
+              translationEnabled: entry.langState.translationEnabled,
+              preferredLang: entry.langState.preferredLang,
+              langUpdatedAt: dcLangTs,
+            }
+          : {}),
+      };
 
       // Deterministic initiator rule prevents simultaneous offer collisions
       if (session.myUid.localeCompare(uid) > 0 && !entry.offerSent) {
@@ -780,6 +893,10 @@ export async function leaveSecureRoom() {
   session.roomData = null;
   session.myUid = null;
   session.pinProof = "";
+  session.handRaised = false;
+  session.networkStatus = "good";
+  session.networkMs = null;
+  session.appliedLocalVideoTier = null;
   session.chatMessages = [];
 
   if (prevRoomId && prevUid) {
@@ -1732,21 +1849,36 @@ export async function syncNetworkQuality(ms, isOffline = false) {
 
 export function setTranslationPreference(enabled, lang = "en") {
   session.translationEnabled = Boolean(enabled);
-  session.preferredLang = lang === "ta" ? "ta" : "en";
+  session.preferredLang = normalizeTranslationLang(lang);
+  session.langUpdatedAt = Date.now();
 
-  const payload = JSON.stringify({
+  const dcPayload = JSON.stringify({
     type: "lang-pref",
     enabled: session.translationEnabled,
     lang: session.preferredLang,
+    updatedAt: session.langUpdatedAt,
+    replyRequested: true,
   });
 
-  session.peers.forEach((entry) => {
+  session.peers.forEach((entry, uid) => {
     if (entry.dataChannel && entry.dataChannel.readyState === "open") {
       try {
-        entry.dataChannel.send(payload);
+        entry.dataChannel.send(dcPayload);
       } catch {
-        // Ignore closed channel errors
+        if (session.roomId) {
+          sendSignal(session.roomId, uid, "lang-pref", {
+            enabled: session.translationEnabled,
+            lang: session.preferredLang,
+            updatedAt: session.langUpdatedAt,
+          }).catch(() => {});
+        }
       }
+    } else if (session.roomId) {
+      sendSignal(session.roomId, uid, "lang-pref", {
+        enabled: session.translationEnabled,
+        lang: session.preferredLang,
+        updatedAt: session.langUpdatedAt,
+      }).catch(() => {});
     }
   });
 
@@ -1754,6 +1886,7 @@ export function setTranslationPreference(enabled, lang = "en") {
     updateDoc(doc(db, "rooms", session.roomId, "participants", session.myUid), {
       translationEnabled: session.translationEnabled,
       preferredLang: session.preferredLang,
+      langUpdatedAt: session.langUpdatedAt,
     }).catch(() => {});
   }
 
@@ -1769,17 +1902,22 @@ export function broadcastTranslatedSpeech(payload) {
 
   let sentCount = 0;
   session.peers.forEach((entry, uid) => {
+    let deliveredViaDC = false;
     if (entry.dataChannel && entry.dataChannel.readyState === "open") {
       try {
         entry.dataChannel.send(serialized);
+        deliveredViaDC = true;
         sentCount += 1;
       } catch (err) {
-        console.warn(`[TF-AI] Failed to send translation to peer ${uid}:`, err);
+        console.warn(`[TF-AI] DataChannel send failed for peer ${uid}, falling back to Firestore:`, err);
       }
-    } else {
-      console.warn(
-        `[TF-AI] DataChannel not open for peer ${uid} (state: ${entry.dataChannel?.readyState || "none"})`
-      );
+    }
+
+    if (!deliveredViaDC) {
+      sentCount += 1;
+      sendSignal(session.roomId, uid, "translated-speech", payload).catch((err) => {
+        console.warn(`[TF-AI] Firestore speech fallback failed for peer ${uid}:`, err);
+      });
     }
   });
 
@@ -1811,3 +1949,7 @@ window.TFWebRTC = {
   getSessionState,
   subscribe: subscribeWebRTC,
 };
+
+window.dispatchEvent(
+  new CustomEvent("tf-webrtc-ready", { detail: getSessionState() })
+);

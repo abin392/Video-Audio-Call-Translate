@@ -3,6 +3,7 @@
     "public": "Front-End/Public",
     "ignore": [
       "firebase.json",
+      "**/firebase-local-fallback.js",
       "**/.*",
       "**/node_modules/**"
     ]

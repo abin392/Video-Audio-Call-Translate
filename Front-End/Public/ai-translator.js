@@ -2,6 +2,12 @@
   const DEFAULT_CONFIG = {
     hfApiToken: "",
     groqApiKey: "",
+    groqApiKeys: [],
+    sarvamApiKey: "",
+    sarvamModel: "saaras:v4",
+    geminiApiKey: "",
+    geminiSttModel: "gemini-3.5-flash-lite",
+    geminiFallbackSttModel: "gemini-3.8-flash",
     proxyBaseUrl: "",
     whisperModel: "whisper-large-v3-turbo",
     whisperAccurateModel: "whisper-large-v3",
@@ -14,13 +20,49 @@
     ],
   };
 
+  const LANG_META = {
+    en: { name: "English", bcp47: "en-US", sarvam: "en-IN", tts: ["en-in", "en-us", "en-gb", "en"] },
+    ta: { name: "Tamil", bcp47: "ta-IN", sarvam: "ta-IN", tts: ["ta-in", "ta"] },
+    hi: { name: "Hindi", bcp47: "hi-IN", sarvam: "hi-IN", tts: ["hi-in", "hi"] },
+    ml: { name: "Malayalam", bcp47: "ml-IN", sarvam: "ml-IN", tts: ["ml-in", "ml"] },
+    ja: { name: "Japanese", bcp47: "ja-JP", sarvam: null, tts: ["ja-jp", "ja"] },
+  };
+
+  const SARVAM_PRIMARY_LANGS = new Set(["ta", "hi", "ml"]);
+  const GOOGLE_PRIMARY_LANGS = new Set(["en", "ja"]);
+
+  function normalizeLang(lang) {
+    const code = String(lang || "en").toLowerCase();
+    return LANG_META[code] ? code : "en";
+  }
+
   function getConfig() {
     return { ...DEFAULT_CONFIG, ...(window.TF_AI_CONFIG || {}) };
   }
 
+  function getGroqKeys() {
+    const cfg = getConfig();
+    const list = [];
+    if (Array.isArray(cfg.groqApiKeys)) {
+      cfg.groqApiKeys.forEach((k) => {
+        const clean = String(k || "").trim();
+        if (clean && !list.includes(clean)) list.push(clean);
+      });
+    }
+    const single = String(cfg.groqApiKey || "").trim();
+    if (single && !list.includes(single)) list.unshift(single);
+    return list;
+  }
+
   function hasValidCredentials() {
     const cfg = getConfig();
-    return Boolean(cfg.proxyBaseUrl || cfg.hfApiToken || cfg.groqApiKey);
+    return Boolean(
+      cfg.proxyBaseUrl ||
+        cfg.sarvamApiKey ||
+        cfg.geminiApiKey ||
+        cfg.hfApiToken ||
+        getGroqKeys().length > 0
+    );
   }
 
   function sleep(ms) {
@@ -55,69 +97,488 @@
       ? "mp4"
       : cleanMime.includes("ogg")
         ? "ogg"
-        : "webm";
+        : cleanMime.includes("wav")
+          ? "wav"
+          : "webm";
 
     return { cleanBlob, cleanMime, ext };
   }
 
+  async function blobToBase64(blob) {
+    const buffer = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
+
   // --------------------------------------------------------------------------
-  // 1. Whisper AI Speech-to-Text & Direct Tamil-Audio -> English Translation
+  // Provider Cooldown & Debug Trace State (Sarvam -> Google Cloud -> Whisper)
   // --------------------------------------------------------------------------
-  async function transcribeWithWhisper(audioBlob, sourceLang = "en") {
+  const sttProviderCooldowns = {
+    sarvam: 0,
+    google: 0,
+    whisper: 0,
+  };
+
+  const debugState = {
+    verbose: true,
+    simulateLimits: {
+      sarvam: false,
+      google: false,
+      whisper: false,
+    },
+    history: [],
+  };
+
+  function recordDebugEvent(event) {
+    const entry = { ts: new Date().toISOString(), ...event };
+    debugState.history.push(entry);
+    if (debugState.history.length > 50) debugState.history.shift();
+    if (debugState.verbose) {
+      console.info("[TF-STT-DEBUG]", entry);
+    }
+  }
+
+  function isProviderCoolingDown(provider) {
+    return Date.now() < (sttProviderCooldowns[provider] || 0);
+  }
+
+  function markProviderExhausted(provider, cooldownMs, reason) {
+    sttProviderCooldowns[provider] = Date.now() + cooldownMs;
+    recordDebugEvent({
+      phase: "limit-switch",
+      provider,
+      cooldownSec: Math.ceil(cooldownMs / 1000),
+      reason,
+    });
+  }
+
+  function getSttProviderChain(sourceLang = "en") {
+    const lang = normalizeLang(sourceLang);
+    if (SARVAM_PRIMARY_LANGS.has(lang)) {
+      return ["sarvam", "google", "whisper"];
+    }
+    if (GOOGLE_PRIMARY_LANGS.has(lang)) {
+      return ["google", "whisper"];
+    }
+    return ["whisper"];
+  }
+
+  // --------------------------------------------------------------------------
+  // Secure Multi-Key & Per-Model Rate-Limit Manager for Groq (Whisper & LLM)
+  // --------------------------------------------------------------------------
+  let activeGroqKeyIndex = 0;
+  const disabledGroqKeys = new Set();
+  const groqKeyModelCooldowns = new Map();
+  const unavailableModelsUntil = new Map();
+
+  function isModelCoolingDown(modelKey) {
+    return Date.now() < (unavailableModelsUntil.get(modelKey) || 0);
+  }
+
+  function coolDownModel(modelKey, ms = 10 * 60 * 1000) {
+    unavailableModelsUntil.set(modelKey, Date.now() + ms);
+  }
+
+  function isKeyModelCoolingDown(keyIdx, modelId) {
+    return Date.now() < (groqKeyModelCooldowns.get(`${keyIdx}:${modelId}`) || 0);
+  }
+
+  function coolDownKeyModel(keyIdx, modelId, ms) {
+    groqKeyModelCooldowns.set(`${keyIdx}:${modelId}`, Date.now() + ms);
+  }
+
+  function parseGroqCooldownMs(retryAfterHeader, resetHeader, errBodyText = "") {
+    const retrySec = Number(retryAfterHeader);
+    if (Number.isFinite(retrySec) && retrySec > 0) {
+      return Math.ceil(retrySec * 1000) + 500;
+    }
+
+    const resetStr = String(resetHeader || "").trim();
+    if (resetStr) {
+      let totalMs = 0;
+      const regex = /(\d+(?:\.\d+)?)(ms|s|m|h)/gi;
+      let match;
+      while ((match = regex.exec(resetStr)) !== null) {
+        const val = parseFloat(match[1]);
+        const unit = match[2].toLowerCase();
+        if (unit === "ms") totalMs += val;
+        else if (unit === "s") totalMs += val * 1000;
+        else if (unit === "m") totalMs += val * 60 * 1000;
+        else if (unit === "h") totalMs += val * 3600 * 1000;
+      }
+      if (totalMs > 0) return Math.ceil(totalMs) + 500;
+    }
+
+    if (/day|daily|rpd|tpd|asd|requests per day/i.test(errBodyText)) {
+      return 60 * 60 * 1000;
+    }
+    return 65 * 1000;
+  }
+
+  async function executeGroqWithFailover({
+    directUrl,
+    proxyPath,
+    modelId,
+    buildFetchOptions,
+  }) {
+    if (isModelCoolingDown(modelId)) {
+      return { ok: false, status: 0, rateLimited: false, errBody: "MODEL_COOLDOWN" };
+    }
+
     const cfg = getConfig();
-    if (!audioBlob || audioBlob.size < 1000) return "";
-
-    const langCode = sourceLang === "ta" ? "ta" : "en";
     const proxyBase = cfg.proxyBaseUrl ? cfg.proxyBaseUrl.replace(/\/$/, "") : "";
-    const { cleanBlob, cleanMime, ext } = prepareAudioUpload(audioBlob);
 
-    if (cfg.groqApiKey || proxyBase) {
-      const groqUrl = proxyBase
-        ? `${proxyBase}/groq/openai/v1/audio/transcriptions`
-        : "https://api.groq.com/openai/v1/audio/transcriptions";
+    if (proxyBase) {
+      try {
+        const opts = buildFetchOptions(null);
+        const res = await fetch(`${proxyBase}${proxyPath}`, opts);
+        if (res.ok) return { ok: true, data: await res.json() };
+        const errBody = await res.text().catch(() => "");
+        if (res.status === 404) coolDownModel(modelId);
+        return { ok: false, status: res.status, rateLimited: res.status === 429, errBody };
+      } catch (err) {
+        return { ok: false, status: 0, rateLimited: false, errBody: err.message };
+      }
+    }
 
-      // Use full whisper-large-v3 for Tamil accuracy; fast turbo model for English
-      const modelId =
-        langCode === "ta"
-          ? cfg.whisperAccurateModel || "whisper-large-v3"
-          : cfg.whisperModel || "whisper-large-v3-turbo";
+    const keys = getGroqKeys();
+    if (keys.length === 0) {
+      return { ok: false, status: 0, rateLimited: false, errBody: "NO_GROQ_KEYS" };
+    }
 
-      const formData = new FormData();
-      formData.append("file", cleanBlob, `speech.${ext}`);
-      formData.append("model", modelId);
-      formData.append("language", langCode);
-      formData.append("response_format", "json");
-      formData.append("temperature", "0");
+    const startIdx = activeGroqKeyIndex % keys.length;
+    let lastFailure = { ok: false, status: 429, rateLimited: true, errBody: "ALL_KEYS_COOLING_DOWN" };
 
-      const headers = {};
-      if (cfg.groqApiKey && !proxyBase) {
-        headers.Authorization = `Bearer ${cfg.groqApiKey}`;
+    for (let offset = 0; offset < keys.length; offset += 1) {
+      const keyIdx = (startIdx + offset) % keys.length;
+      if (disabledGroqKeys.has(keyIdx)) continue;
+      if (isKeyModelCoolingDown(keyIdx, modelId)) continue;
+
+      const apiKey = keys[keyIdx];
+      try {
+        const opts = buildFetchOptions(apiKey);
+        const res = await fetch(directUrl, opts);
+
+        if (res.ok) {
+          activeGroqKeyIndex = keyIdx;
+          const remainingReq = res.headers.get("x-ratelimit-remaining-requests");
+          if (remainingReq !== null && Number(remainingReq) <= 0) {
+            const resetMs = parseGroqCooldownMs(
+              null,
+              res.headers.get("x-ratelimit-reset-requests"),
+              "daily"
+            );
+            coolDownKeyModel(keyIdx, modelId, resetMs);
+            if (keys.length > 1) {
+              activeGroqKeyIndex = (keyIdx + 1) % keys.length;
+            }
+          }
+          return { ok: true, data: await res.json() };
+        }
+
+        const errBody = await res.text().catch(() => "");
+        const isBlockedAccess =
+          res.status === 400 && /blocked_api_access/i.test(errBody);
+
+        if (res.status === 401 || res.status === 403 || isBlockedAccess) {
+          disabledGroqKeys.add(keyIdx);
+          lastFailure = { ok: false, status: res.status, rateLimited: false, errBody };
+          continue;
+        }
+
+        if (res.status === 429) {
+          const cooldownMs = parseGroqCooldownMs(
+            res.headers.get("retry-after"),
+            res.headers.get("x-ratelimit-reset-requests"),
+            errBody
+          );
+          coolDownKeyModel(keyIdx, modelId, cooldownMs);
+          lastFailure = { ok: false, status: 429, rateLimited: true, errBody };
+          continue;
+        }
+
+        if (res.status === 400 || res.status === 404) {
+          coolDownModel(modelId);
+          return { ok: false, status: res.status, rateLimited: false, errBody };
+        }
+
+        lastFailure = { ok: false, status: res.status, rateLimited: false, errBody };
+      } catch (err) {
+        lastFailure = { ok: false, status: 0, rateLimited: false, errBody: err.message };
+      }
+    }
+
+    return lastFailure;
+  }
+
+  // --------------------------------------------------------------------------
+  // 1A. Sarvam AI Speech-to-Text (Primary for Tamil, Hindi, Malayalam)
+  // --------------------------------------------------------------------------
+  async function transcribeWithSarvam(audioBlob, sourceLang = "ta") {
+    const lang = normalizeLang(sourceLang);
+    const meta = LANG_META[lang];
+    if (!meta?.sarvam) {
+      return { ok: false, limitHit: false, reason: "UNSUPPORTED_LANG", text: "" };
+    }
+
+    if (debugState.simulateLimits.sarvam) {
+      markProviderExhausted("sarvam", 5 * 60 * 1000, "SIMULATED_429_LIMIT");
+      return { ok: false, limitHit: true, status: 429, reason: "SIMULATED_LIMIT", text: "" };
+    }
+
+    if (isProviderCoolingDown("sarvam")) {
+      return { ok: false, limitHit: true, status: 429, reason: "COOLDOWN_ACTIVE", text: "" };
+    }
+
+    const cfg = getConfig();
+    const proxyBase = cfg.proxyBaseUrl ? cfg.proxyBaseUrl.replace(/\/$/, "") : "";
+    if (!cfg.sarvamApiKey && !proxyBase) {
+      return { ok: false, limitHit: false, reason: "SARVAM_KEY_MISSING", text: "" };
+    }
+
+    const { cleanBlob, ext } = prepareAudioUpload(audioBlob);
+    const url = proxyBase
+      ? `${proxyBase}/sarvam/speech-to-text`
+      : "https://api.sarvam.ai/speech-to-text";
+
+    const formData = new FormData();
+    formData.append("file", cleanBlob, `speech.${ext}`);
+    formData.append("model", cfg.sarvamModel || "saaras:v4");
+    formData.append("mode", "transcribe");
+    formData.append("language_code", meta.sarvam);
+
+    const headers = {};
+    if (cfg.sarvamApiKey && !proxyBase) {
+      headers["api-subscription-key"] = cfg.sarvamApiKey;
+    }
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        return {
+          ok: true,
+          provider: "sarvam",
+          text: cleanTranscript(data?.transcript || data?.text),
+        };
+      }
+
+      const errBody = await res.text().catch(() => "");
+      const isLimitOrQuota =
+        res.status === 429 ||
+        res.status === 402 ||
+        /quota|limit|credit|insufficient|rate/i.test(errBody);
+
+      if (isLimitOrQuota || res.status === 401 || res.status === 403) {
+        const cooldownMs = isLimitOrQuota ? 15 * 60 * 1000 : 10 * 60 * 1000;
+        markProviderExhausted("sarvam", cooldownMs, `HTTP_${res.status}`);
+      }
+
+      return {
+        ok: false,
+        limitHit: isLimitOrQuota,
+        status: res.status,
+        reason: `SARVAM_HTTP_${res.status}: ${errBody}`,
+        text: "",
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        limitHit: false,
+        status: 0,
+        reason: `SARVAM_NETWORK_ERROR: ${err.message}`,
+        text: "",
+      };
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 1B. Google Cloud Speech-to-Text (Primary for English & Japanese; Fallback #1 for Sarvam)
+  // --------------------------------------------------------------------------
+  async function transcribeWithGoogleCloud(audioBlob, sourceLang = "en") {
+    const lang = normalizeLang(sourceLang);
+    const meta = LANG_META[lang];
+
+    if (debugState.simulateLimits.google) {
+      markProviderExhausted("google", 5 * 60 * 1000, "SIMULATED_429_LIMIT");
+      return { ok: false, limitHit: true, status: 429, reason: "SIMULATED_LIMIT", text: "" };
+    }
+
+    if (isProviderCoolingDown("google")) {
+      return { ok: false, limitHit: true, status: 429, reason: "COOLDOWN_ACTIVE", text: "" };
+    }
+
+    const cfg = getConfig();
+    const proxyBase = cfg.proxyBaseUrl ? cfg.proxyBaseUrl.replace(/\/$/, "") : "";
+    if (!cfg.geminiApiKey && !proxyBase) {
+      return { ok: false, limitHit: false, reason: "GEMINI_API_KEY_MISSING", text: "" };
+    }
+
+    const { cleanBlob, cleanMime } = prepareAudioUpload(audioBlob);
+    const audioBase64 = await blobToBase64(cleanBlob);
+    const models = [
+      cfg.geminiSttModel || "gemini-3.5-flash-lite",
+      cfg.geminiFallbackSttModel || "gemini-3.8-flash",
+    ].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+
+    let lastErr = { ok: false, limitHit: false, status: 0, reason: "GOOGLE_FLASH_FAILED", text: "" };
+
+    for (const modelId of models) {
+      const url = proxyBase
+        ? `${proxyBase}/gemini/v1beta/models/${encodeURIComponent(modelId)}:generateContent`
+        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+
+      const headers = { "Content-Type": "application/json" };
+      if (cfg.geminiApiKey && !proxyBase) {
+        headers["x-goog-api-key"] = cfg.geminiApiKey;
       }
 
       try {
-        const res = await fetch(groqUrl, {
+        const res = await fetch(url, {
           method: "POST",
           headers,
-          body: formData,
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text: `Transcribe the spoken ${meta.name} (${meta.bcp47}) audio accurately in native ${meta.name} script. Return ONLY the verbatim spoken text with no timestamps, quotes, or explanations. If there is only silence or noise, return an empty string.`,
+                  },
+                  {
+                    inline_data: {
+                      mime_type: cleanMime || "audio/webm",
+                      data: audioBase64,
+                    },
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              temperature: 0,
+              maxOutputTokens: 256,
+            },
+          }),
         });
 
         if (res.ok) {
           const data = await res.json();
-          return cleanTranscript(data?.text);
+          const rawText = (data?.candidates?.[0]?.content?.parts || [])
+            .map((p) => p?.text || "")
+            .join(" ")
+            .trim();
+          return {
+            ok: true,
+            provider: `google-flash (${modelId})`,
+            text: cleanTranscript(rawText),
+          };
         }
 
         const errBody = await res.text().catch(() => "");
-        console.warn(`[TF-AI] Groq Whisper (${modelId}) ${res.status}:`, errBody);
-        if (!cfg.hfApiToken) {
-          throw new Error(`WHISPER_ERROR_${res.status}: ${errBody}`);
+        const isQuota =
+          res.status === 429 ||
+          /RESOURCE_EXHAUSTED|quota|rate|limit/i.test(errBody);
+
+        lastErr = {
+          ok: false,
+          limitHit: isQuota,
+          status: res.status,
+          reason: `GEMINI_${modelId}_HTTP_${res.status}: ${errBody}`,
+          text: "",
+        };
+
+        if (res.status === 429 || res.status === 404) continue;
+        if (res.status === 401 || res.status === 403) {
+          markProviderExhausted("google", 10 * 60 * 1000, `GEMINI_AUTH_${res.status}`);
+          return lastErr;
         }
       } catch (err) {
-        console.warn("[TF-AI] Groq Whisper failed, trying HF fallback:", err.message);
-        if (!cfg.hfApiToken && !proxyBase) throw err;
+        lastErr = {
+          ok: false,
+          limitHit: false,
+          status: 0,
+          reason: `GEMINI_NETWORK_ERROR: ${err.message}`,
+          text: "",
+        };
       }
     }
 
-    // Fallback: Hugging Face Serverless Whisper
+    if (lastErr.limitHit) {
+      markProviderExhausted("google", 65 * 1000, "GEMINI_429_LIMIT");
+    }
+    return lastErr;
+  }
+
+  // --------------------------------------------------------------------------
+  // 1C. Whisper AI Speech-to-Text (Final Fallback: Groq -> HF)
+  // --------------------------------------------------------------------------
+  async function transcribeWithWhisper(audioBlob, sourceLang = "en") {
+    const cfg = getConfig();
+    if (!audioBlob || audioBlob.size < 500) return "";
+    if (debugState.simulateLimits.whisper) {
+      markProviderExhausted("whisper", 5 * 60 * 1000, "SIMULATED_429_LIMIT");
+      throw new Error("WHISPER_SIMULATED_LIMIT_429");
+    }
+
+    const langCode = normalizeLang(sourceLang);
+    const proxyBase = cfg.proxyBaseUrl ? cfg.proxyBaseUrl.replace(/\/$/, "") : "";
+    const { cleanBlob, cleanMime, ext } = prepareAudioUpload(audioBlob);
+
+    if (getGroqKeys().length > 0 || proxyBase) {
+      const primaryModel =
+        langCode === "en"
+          ? cfg.whisperModel || "whisper-large-v3-turbo"
+          : cfg.whisperAccurateModel || "whisper-large-v3";
+      const secondaryModel =
+        primaryModel === "whisper-large-v3"
+          ? "whisper-large-v3-turbo"
+          : "whisper-large-v3";
+
+      let lastErr = null;
+
+      for (const modelId of [primaryModel, secondaryModel]) {
+        const result = await executeGroqWithFailover({
+          directUrl: "https://api.groq.com/openai/v1/audio/transcriptions",
+          proxyPath: "/groq/openai/v1/audio/transcriptions",
+          modelId,
+          buildFetchOptions: (apiKey) => {
+            const formData = new FormData();
+            formData.append("file", cleanBlob, `speech.${ext}`);
+            formData.append("model", modelId);
+            formData.append("language", langCode);
+            formData.append("response_format", "json");
+            formData.append("temperature", "0");
+
+            const headers = {};
+            if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+            return { method: "POST", headers, body: formData };
+          },
+        });
+
+        if (result.ok) {
+          return cleanTranscript(result.data?.text);
+        }
+
+        lastErr = result;
+        if (result.rateLimited) continue;
+        break;
+      }
+
+      if (!cfg.hfApiToken && lastErr) {
+        throw new Error(`WHISPER_ERROR_${lastErr.status}: ${lastErr.errBody}`);
+      }
+    }
+
     if (cfg.hfApiToken || proxyBase) {
       const hfUrl = proxyBase
         ? `${proxyBase}/hf/hf-inference/models/${cfg.hfWhisperModel}`
@@ -155,67 +616,114 @@
     throw new Error("AI_API_KEY_MISSING");
   }
 
-  // Direct Speech-to-English Translation via Groq whisper-large-v3 (/audio/translations)
+  // --------------------------------------------------------------------------
+  // 1D. Unified Auto-Routed STT Pipeline
+  //     ta/hi/ml -> Sarvam -> Google Cloud -> Whisper
+  //     en/ja    -> Google Cloud -> Whisper
+  // --------------------------------------------------------------------------
+  async function transcribeSpeechWithRouting(audioBlob, sourceLang = "en") {
+    if (!audioBlob || audioBlob.size < 500) {
+      return { text: "", provider: "none", attempts: [] };
+    }
+
+    const lang = normalizeLang(sourceLang);
+    const chain = getSttProviderChain(lang);
+    const attempts = [];
+
+    for (const provider of chain) {
+      if (provider === "sarvam") {
+        const res = await transcribeWithSarvam(audioBlob, lang);
+        attempts.push({ provider: "sarvam", ok: res.ok, reason: res.reason || "OK" });
+        if (res.ok) {
+          recordDebugEvent({ phase: "stt-success", lang, provider: "sarvam", attempts });
+          return { text: res.text, provider: "sarvam", attempts };
+        }
+        recordDebugEvent({
+          phase: "stt-failover",
+          lang,
+          from: "sarvam",
+          to: "google",
+          reason: res.reason,
+        });
+        continue;
+      }
+
+      if (provider === "google") {
+        const res = await transcribeWithGoogleCloud(audioBlob, lang);
+        attempts.push({ provider: res.provider || "google", ok: res.ok, reason: res.reason || "OK" });
+        if (res.ok) {
+          recordDebugEvent({
+            phase: "stt-success",
+            lang,
+            provider: res.provider || "google",
+            attempts,
+          });
+          return { text: res.text, provider: res.provider || "google", attempts };
+        }
+        recordDebugEvent({
+          phase: "stt-failover",
+          lang,
+          from: "google",
+          to: "whisper",
+          reason: res.reason,
+        });
+        continue;
+      }
+
+      if (provider === "whisper") {
+        try {
+          const text = await transcribeWithWhisper(audioBlob, lang);
+          attempts.push({ provider: "whisper", ok: true, reason: "OK" });
+          recordDebugEvent({ phase: "stt-success", lang, provider: "whisper", attempts });
+          return { text, provider: "whisper", attempts };
+        } catch (err) {
+          attempts.push({ provider: "whisper", ok: false, reason: err.message });
+          recordDebugEvent({
+            phase: "stt-failed",
+            lang,
+            provider: "whisper",
+            reason: err.message,
+          });
+        }
+      }
+    }
+
+    throw new Error(`ALL_STT_PROVIDERS_FAILED: ${JSON.stringify(attempts)}`);
+  }
+
+  // Keep existing direct audio translation helper for backwards compatibility
   async function translateAudioToEnglishWithWhisper(audioBlob) {
     const cfg = getConfig();
     if (!audioBlob || audioBlob.size < 1000) return "";
     const proxyBase = cfg.proxyBaseUrl ? cfg.proxyBaseUrl.replace(/\/$/, "") : "";
-    if (!cfg.groqApiKey && !proxyBase) return "";
+    if (getGroqKeys().length === 0 && !proxyBase) return "";
 
     const { cleanBlob, ext } = prepareAudioUpload(audioBlob);
-    const groqUrl = proxyBase
-      ? `${proxyBase}/groq/openai/v1/audio/translations`
-      : "https://api.groq.com/openai/v1/audio/translations";
+    const modelId = cfg.whisperAccurateModel || "whisper-large-v3";
 
-    const formData = new FormData();
-    formData.append("file", cleanBlob, `speech.${ext}`);
-    formData.append("model", cfg.whisperAccurateModel || "whisper-large-v3");
-    formData.append("response_format", "json");
-    formData.append("temperature", "0");
+    const result = await executeGroqWithFailover({
+      directUrl: "https://api.groq.com/openai/v1/audio/translations",
+      proxyPath: "/groq/openai/v1/audio/translations",
+      modelId,
+      buildFetchOptions: (apiKey) => {
+        const formData = new FormData();
+        formData.append("file", cleanBlob, `speech.${ext}`);
+        formData.append("model", modelId);
+        formData.append("response_format", "json");
+        formData.append("temperature", "0");
 
-    const headers = {};
-    if (cfg.groqApiKey && !proxyBase) {
-      headers.Authorization = `Bearer ${cfg.groqApiKey}`;
-    }
+        const headers = {};
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+        return { method: "POST", headers, body: formData };
+      },
+    });
 
-    try {
-      const res = await fetch(groqUrl, {
-        method: "POST",
-        headers,
-        body: formData,
-      });
-
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => "");
-        console.warn(`[TF-AI] Groq Whisper Audio Translation ${res.status}:`, errBody);
-        return "";
-      }
-
-      const data = await res.json();
-      const translated = cleanTranscript(data?.text);
-      if (translated) {
-        console.info("[TF-AI] Engine: Whisper Large V3 Audio Translation (ta -> en)");
-      }
-      return translated;
-    } catch (err) {
-      console.warn("[TF-AI] Groq Whisper Audio Translation error:", err.message);
-      return "";
-    }
+    return result.ok ? cleanTranscript(result.data?.text) : "";
   }
 
   // --------------------------------------------------------------------------
-  // 2. OPUS-MT (en -> ta) + Active Groq Models (ta <-> en) + MyMemory Backup
+  // 2. Multi-Language Text Translation (OPUS-MT en->ta, Groq all pairs, MyMemory)
   // --------------------------------------------------------------------------
-  const unavailableModelsUntil = new Map();
-
-  function isModelCoolingDown(modelKey) {
-    return Date.now() < (unavailableModelsUntil.get(modelKey) || 0);
-  }
-
-  function coolDownModel(modelKey, ms = 10 * 60 * 1000) {
-    unavailableModelsUntil.set(modelKey, Date.now() + ms);
-  }
-
   async function callHfOpusEnToTa(text) {
     const cfg = getConfig();
     const proxyBase = cfg.proxyBaseUrl ? cfg.proxyBaseUrl.replace(/\/$/, "") : "";
@@ -247,9 +755,7 @@
         }
 
         if (!res.ok) {
-          const errBody = await res.text().catch(() => "");
-          console.warn(`[TF-AI] HF ${modelId} returned ${res.status}:`, errBody);
-          if ([400, 401, 403, 404, 410, 422].includes(res.status)) {
+          if ([400, 401, 402, 403, 404, 410, 422].includes(res.status)) {
             coolDownModel(modelId);
           }
           return "";
@@ -261,8 +767,7 @@
           : data?.translation_text;
         return String(translated || "").trim();
       }
-    } catch (err) {
-      console.warn(`[TF-AI] HF ${modelId} error:`, err.message);
+    } catch {
       coolDownModel(modelId);
     }
 
@@ -272,19 +777,10 @@
   async function translateWithGroq(text, sourceLang, targetLang) {
     const cfg = getConfig();
     const proxyBase = cfg.proxyBaseUrl ? cfg.proxyBaseUrl.replace(/\/$/, "") : "";
-    if (!cfg.groqApiKey && !proxyBase) return "";
+    if (getGroqKeys().length === 0 && !proxyBase) return "";
 
-    const groqUrl = proxyBase
-      ? `${proxyBase}/groq/openai/v1/chat/completions`
-      : "https://api.groq.com/openai/v1/chat/completions";
-
-    const srcName = sourceLang === "ta" ? "Tamil" : "English";
-    const tgtName = targetLang === "ta" ? "Tamil" : "English";
-
-    const headers = { "Content-Type": "application/json" };
-    if (cfg.groqApiKey && !proxyBase) {
-      headers.Authorization = `Bearer ${cfg.groqApiKey}`;
-    }
+    const srcName = LANG_META[normalizeLang(sourceLang)].name;
+    const tgtName = LANG_META[normalizeLang(targetLang)].name;
 
     const candidates = Array.isArray(cfg.groqTranslateModels)
       ? cfg.groqTranslateModels
@@ -300,7 +796,7 @@
         messages: [
           {
             role: "system",
-            content: `You are a real-time voice call translator. Translate the user's ${srcName} speech (including colloquial Tamil or Tanglish) into natural, accurate spoken ${tgtName}. Output ONLY the translated ${tgtName} sentence with no quotes, tags, or explanations.`,
+            content: `You are a real-time voice call translator. Translate the user's spoken ${srcName} (including colloquial or code-mixed speech) into natural, accurate spoken ${tgtName} in native ${tgtName} script. Output ONLY the translated ${tgtName} sentence with no quotes, tags, or explanations.`,
           },
           { role: "user", content: text },
         ],
@@ -313,35 +809,26 @@
         body.reasoning_effort = "none";
       }
 
-      try {
-        const res = await fetch(groqUrl, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-        });
+      const serializedBody = JSON.stringify(body);
+      const result = await executeGroqWithFailover({
+        directUrl: "https://api.groq.com/openai/v1/chat/completions",
+        proxyPath: "/groq/openai/v1/chat/completions",
+        modelId,
+        buildFetchOptions: (apiKey) => {
+          const headers = { "Content-Type": "application/json" };
+          if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+          return { method: "POST", headers, body: serializedBody };
+        },
+      });
 
-        if (!res.ok) {
-          const errBody = await res.text().catch(() => "");
-          console.warn(`[TF-AI] Groq (${modelId}) ${res.status}:`, errBody);
-          if ([400, 403, 404].includes(res.status)) {
-            coolDownModel(modelId);
-          }
-          continue;
-        }
+      if (!result.ok) continue;
 
-        const data = await res.json();
-        const raw = String(data?.choices?.[0]?.message?.content || "")
-          .replace(/<think>[\s\S]*?<\/think>/gi, "")
-          .trim()
-          .replace(/^["']|["']$/g, "");
+      const raw = String(result.data?.choices?.[0]?.message?.content || "")
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .trim()
+        .replace(/^["']|["']$/g, "");
 
-        if (raw) {
-          console.info(`[TF-AI] Engine: Groq (${modelId})`);
-          return raw;
-        }
-      } catch (err) {
-        console.warn(`[TF-AI] Groq (${modelId}) network error:`, err.message);
-      }
+      if (raw) return raw;
     }
 
     return "";
@@ -349,14 +836,13 @@
 
   async function translateWithMyMemoryFallback(text, sourceLang, targetLang) {
     try {
-      const langPair = `${sourceLang === "ta" ? "ta" : "en"}|${targetLang === "ta" ? "ta" : "en"}`;
+      const langPair = `${normalizeLang(sourceLang)}|${normalizeLang(targetLang)}`;
       const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(langPair)}`;
       const res = await fetch(url);
       if (!res.ok) return "";
       const data = await res.json();
       const translated = String(data?.responseData?.translatedText || "").trim();
       if (!translated || translated.toUpperCase().includes("MYMEMORY WARNING")) return "";
-      console.info("[TF-AI] Engine: MyMemory fallback");
       return translated;
     } catch {
       return "";
@@ -365,33 +851,72 @@
 
   async function translateWithOpusMT(text, sourceLang = "en", targetLang = "ta") {
     const clean = String(text || "").trim();
+    const src = normalizeLang(sourceLang);
+    const tgt = normalizeLang(targetLang);
     if (!clean) return "";
-    if (sourceLang === targetLang) return clean;
+    if (src === tgt) return clean;
 
-    const isEnToTa = sourceLang === "en" && targetLang === "ta";
-
-    // 1. OPUS-MT via HF Inference (currently deployed for English -> Tamil only)
-    if (isEnToTa) {
+    if (src === "en" && tgt === "ta") {
       const opusResult = await callHfOpusEnToTa(clean);
-      if (opusResult) {
-        console.info("[TF-AI] Engine: OPUS-MT (Helsinki-NLP/opus-mt-en-dra)");
-        return opusResult;
+      if (opusResult) return opusResult;
+    }
+
+    const groqResult = await translateWithGroq(clean, src, tgt);
+    if (groqResult) return groqResult;
+
+    // Fallback to Google Flash (AQ. key) if Groq is rate-limited or unavailable
+    const cfg = getConfig();
+    const proxyBase = cfg.proxyBaseUrl ? cfg.proxyBaseUrl.replace(/\/$/, "") : "";
+    if (cfg.geminiApiKey || proxyBase) {
+      const modelId = cfg.geminiSttModel || "gemini-3.5-flash-lite";
+      const srcName = LANG_META[src].name;
+      const tgtName = LANG_META[tgt].name;
+      const url = proxyBase
+        ? `${proxyBase}/gemini/v1beta/models/${encodeURIComponent(modelId)}:generateContent`
+        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+      const headers = { "Content-Type": "application/json" };
+      if (cfg.geminiApiKey && !proxyBase) headers["x-goog-api-key"] = cfg.geminiApiKey;
+
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text: `Translate this spoken ${srcName} sentence into natural spoken ${tgtName} in native ${tgtName} script. Return ONLY the translated sentence with no quotes or explanations:\n${clean}`,
+                  },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 256 },
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const geminiText = (data?.candidates?.[0]?.content?.parts || [])
+            .map((p) => p?.text || "")
+            .join(" ")
+            .trim()
+            .replace(/^["'`]+|["'`]+$/g, "");
+          if (geminiText) return geminiText;
+        }
+      } catch {
+        // Fall through to MyMemory
       }
     }
 
-    // 2. Fast Groq public models (handles both Tamil -> English & English -> Tamil)
-    const groqResult = await translateWithGroq(clean, sourceLang, targetLang);
-    if (groqResult) return groqResult;
-
-    // 3. Last-resort MyMemory fallback
-    const mmResult = await translateWithMyMemoryFallback(clean, sourceLang, targetLang);
+    const mmResult = await translateWithMyMemoryFallback(clean, src, tgt);
     if (mmResult) return mmResult;
 
     throw new Error("ALL_TRANSLATION_ENGINES_FAILED");
   }
 
   // --------------------------------------------------------------------------
-  // 3. Shared AudioContext & Reliable Chrome/Mobile Web Speech Playback
+  // 3. Shared AudioContext & 5-Language Web Speech API Playback
   // --------------------------------------------------------------------------
   let sharedAudioCtx = null;
   let isSpeakingTTS = false;
@@ -439,10 +964,7 @@
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     try {
       loadSpeechVoices();
-      // Reset any stalled synthesis state without queuing a hanging blank utterance
-      if (!isSpeakingTTS) {
-        window.speechSynthesis.cancel();
-      }
+      if (!isSpeakingTTS) window.speechSynthesis.cancel();
       window.speechSynthesis.resume();
     } catch {
       // Ignore unlock errors
@@ -450,19 +972,17 @@
   }
 
   function pickVoiceForLang(targetLang) {
+    const lang = normalizeLang(targetLang);
     const voices = loadSpeechVoices();
-    const prefix = targetLang === "ta" ? "ta" : "en";
-    const preferredLocales =
-      targetLang === "ta" ? ["ta-in", "ta"] : ["en-in", "en-us", "en-gb", "en"];
+    const preferredLocales = LANG_META[lang].tts;
 
-    // Prefer OS local voices first (Google remote voices frequently fail silently on Windows Chrome)
     const localVoices = voices.filter((v) => v.localService);
     for (const pool of [localVoices, voices]) {
       for (const loc of preferredLocales) {
         const match = pool.find((v) => v.lang?.toLowerCase() === loc);
         if (match) return match;
       }
-      const prefixMatch = pool.find((v) => v.lang?.toLowerCase().startsWith(prefix));
+      const prefixMatch = pool.find((v) => v.lang?.toLowerCase().startsWith(lang));
       if (prefixMatch) return prefixMatch;
     }
 
@@ -475,9 +995,7 @@
     activeUtterance = null;
     setTimeout(() => {
       isSpeakingTTS = false;
-      if (speechQueue.length === 0) {
-        emitSpeakingState(false);
-      }
+      if (speechQueue.length === 0) emitSpeakingState(false);
       processSpeechQueue();
     }, 180);
   }
@@ -490,10 +1008,11 @@
     }
 
     const next = speechQueue.shift();
+    const lang = normalizeLang(next.lang);
     const utterance = new SpeechSynthesisUtterance(next.text);
-    const voice = pickVoiceForLang(next.lang);
+    const voice = pickVoiceForLang(lang);
 
-    utterance.lang = next.lang === "ta" ? "ta-IN" : "en-US";
+    utterance.lang = LANG_META[lang].bcp47;
     if (voice) utterance.voice = voice;
     utterance.rate = 1.0;
     utterance.pitch = 1;
@@ -504,21 +1023,12 @@
     emitSpeakingState(true);
 
     let finished = false;
-    const onDone = (ev) => {
+    const onDone = () => {
       if (finished) return;
       finished = true;
-      if (ev?.type === "error" && ev.error !== "interrupted" && ev.error !== "canceled") {
-        console.warn("[TF-AI] Web Speech playback error:", ev.error);
-      }
       finishCurrentUtterance();
     };
 
-    utterance.onstart = () => {
-      console.info(
-        `[TF-AI] Audio playing (${utterance.lang}, voice: ${voice?.name || "system default"}):`,
-        next.text
-      );
-    };
     utterance.onend = onDone;
     utterance.onerror = onDone;
 
@@ -526,18 +1036,14 @@
     ttsSafetyTimer = setTimeout(onDone, Math.max(5500, next.text.length * 150));
 
     try {
-      // Clear any stuck Chromium queue before speaking
       if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
         window.speechSynthesis.cancel();
       }
       window.speechSynthesis.resume();
       setTimeout(() => {
-        if (!finished) {
-          window.speechSynthesis.speak(utterance);
-        }
+        if (!finished) window.speechSynthesis.speak(utterance);
       }, 40);
-    } catch (err) {
-      console.warn("[TF-AI] speechSynthesis.speak failed:", err);
+    } catch {
       onDone();
     }
   }
@@ -545,10 +1051,9 @@
   function speakTranslatedText(text, targetLang = "en") {
     const clean = String(text || "").trim();
     if (!clean) return;
-    if (speechQueue.length >= 3) {
-      speechQueue = speechQueue.slice(-1);
-    }
-    speechQueue.push({ text: clean, lang: targetLang === "ta" ? "ta" : "en" });
+    // Allow up to 6 queued utterances so multiple room members don't cut each other off
+    if (speechQueue.length >= 6) speechQueue = speechQueue.slice(-2);
+    speechQueue.push({ text: clean, lang: normalizeLang(targetLang) });
     processSpeechQueue();
   }
 
@@ -590,16 +1095,12 @@
     const rawAudioTrack = stream?.getAudioTracks?.()[0];
     const audioCtx = ensureAudioContext();
     if (!audioCtx || !rawAudioTrack || typeof MediaRecorder === "undefined") {
-      console.warn("[TF-AI] Voice capture unavailable.");
       return { stop: () => {} };
     }
 
     const audioOnlyStream = new MediaStream([rawAudioTrack]);
-
     const resumeCtx = () => {
-      if (audioCtx.state === "suspended") {
-        audioCtx.resume().catch(() => {});
-      }
+      if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     };
     resumeCtx();
     window.addEventListener("pointerdown", resumeCtx, { passive: true });
@@ -620,10 +1121,12 @@
     let speechStartedAt = 0;
     let lastVoiceAt = 0;
 
-    const SPEECH_RMS_THRESHOLD = 0.015;
-    const SILENCE_STOP_MS = 950;
+    // Tuned for both desktop Host mics and softer mobile/laptop Member mics
+    const SPEECH_RMS_THRESHOLD = 0.01;
+    const SILENCE_STOP_MS = 900;
     const MAX_CHUNK_MS = 7000;
-    const MIN_SPEECH_MS = 500;
+    const MIN_SPEECH_MS = 380;
+    let fallbackClonedTrack = null;
 
     function startSegment() {
       if (stopped || recorder) return;
@@ -632,10 +1135,19 @@
         recorder = mimeType
           ? new MediaRecorder(audioOnlyStream, { mimeType })
           : new MediaRecorder(audioOnlyStream);
-      } catch (err) {
-        console.warn("[TF-AI] MediaRecorder init failed:", err);
-        recorder = null;
-        return;
+      } catch {
+        try {
+          if (!fallbackClonedTrack || fallbackClonedTrack.readyState !== "live") {
+            fallbackClonedTrack = rawAudioTrack.clone();
+          }
+          const clonedStream = new MediaStream([fallbackClonedTrack]);
+          recorder = mimeType
+            ? new MediaRecorder(clonedStream, { mimeType })
+            : new MediaRecorder(clonedStream);
+        } catch {
+          recorder = null;
+          return;
+        }
       }
 
       speechStartedAt = Date.now();
@@ -648,8 +1160,7 @@
         const blob = new Blob(chunks, { type: cleanMime });
         chunks = [];
         recorder = null;
-        if (!stopped && duration >= MIN_SPEECH_MS && blob.size > 1000) {
-          console.info(`[TF-AI] Captured speech clip (${duration}ms, ${blob.size} bytes)`);
+        if (!stopped && duration >= MIN_SPEECH_MS && blob.size > 700) {
           onSpeechBlob?.(blob);
         }
       };
@@ -677,7 +1188,6 @@
         audioCtx.resume().catch(() => {});
         return;
       }
-
       if (isSpeakingNow() || !rawAudioTrack.enabled || rawAudioTrack.readyState !== "live") {
         stopSegment();
         return;
@@ -694,17 +1204,12 @@
 
       if (rms >= SPEECH_RMS_THRESHOLD) {
         lastVoiceAt = now;
-        if (!recorder) {
-          startSegment();
-        } else if (now - speechStartedAt >= MAX_CHUNK_MS) {
-          stopSegment();
-        }
+        if (!recorder) startSegment();
+        else if (now - speechStartedAt >= MAX_CHUNK_MS) stopSegment();
       } else if (recorder && now - lastVoiceAt >= SILENCE_STOP_MS) {
         stopSegment();
       }
     }, 85);
-
-    console.info("[TF-AI] Voice capture pipeline active.");
 
     return {
       stop() {
@@ -713,6 +1218,14 @@
         window.removeEventListener("pointerdown", resumeCtx);
         window.removeEventListener("keydown", resumeCtx);
         stopSegment();
+        if (fallbackClonedTrack) {
+          try {
+            fallbackClonedTrack.stop();
+          } catch {
+            // Ignore stop errors
+          }
+          fallbackClonedTrack = null;
+        }
         try {
           source.disconnect();
         } catch {
@@ -722,20 +1235,86 @@
     };
   }
 
-  window.TFTestAITranslate = async (
-    text = "வணக்கம், எல்லாம் நல்லா இருக்கீங்களா",
-    from = "ta",
-    to = "en"
-  ) => {
-    unlockSpeech();
-    const out = await translateWithOpusMT(text, from, to);
-    console.info(`[TF-AI TEST] (${from} -> ${to}):`, out);
-    speakTranslatedText(out, to);
-    return out;
+  // --------------------------------------------------------------------------
+  // 5. Built-In Test Debug & Status Controls (Browser Console)
+  // --------------------------------------------------------------------------
+  function getProviderStatus() {
+    const now = Date.now();
+    const cfg = getConfig();
+    return {
+      sarvam: {
+        configured: Boolean(cfg.sarvamApiKey || cfg.proxyBaseUrl),
+        languages: ["ta", "hi", "ml"],
+        coolingDownSec: Math.max(0, Math.ceil((sttProviderCooldowns.sarvam - now) / 1000)),
+        simulatedLimit: debugState.simulateLimits.sarvam,
+      },
+      google: {
+        configured: Boolean(cfg.geminiApiKey || cfg.proxyBaseUrl),
+        languages: ["en", "ja"],
+        mode: cfg.geminiSttModel || "gemini-3.5-flash-lite",
+        coolingDownSec: Math.max(0, Math.ceil((sttProviderCooldowns.google - now) / 1000)),
+        simulatedLimit: debugState.simulateLimits.google,
+      },
+      whisper: {
+        configured: Boolean(getGroqKeys().length > 0 || cfg.hfApiToken || cfg.proxyBaseUrl),
+        languages: ["en", "ta", "hi", "ml", "ja"],
+        coolingDownSec: Math.max(0, Math.ceil((sttProviderCooldowns.whisper - now) / 1000)),
+        simulatedLimit: debugState.simulateLimits.whisper,
+      },
+    };
+  }
+
+  function getGroqKeyStatus() {
+    const keys = getGroqKeys();
+    const now = Date.now();
+    return keys.map((_, idx) => {
+      const cooldowns = {};
+      groqKeyModelCooldowns.forEach((until, mapKey) => {
+        if (mapKey.startsWith(`${idx}:`) && until > now) {
+          cooldowns[mapKey.slice(mapKey.indexOf(":") + 1)] = `${Math.ceil((until - now) / 1000)}s`;
+        }
+      });
+      return {
+        keySlot: `Key #${idx + 1}`,
+        active: idx === activeGroqKeyIndex % Math.max(1, keys.length),
+        disabled: disabledGroqKeys.has(idx),
+        cooldowns,
+      };
+    });
+  }
+
+  window.TFSttDebug = {
+    getChain: getSttProviderChain,
+    getStatus: getProviderStatus,
+    getHistory: () => [...debugState.history],
+    simulateLimit(provider, enabled = true) {
+      if (provider in debugState.simulateLimits) {
+        debugState.simulateLimits[provider] = Boolean(enabled);
+        if (!enabled) sttProviderCooldowns[provider] = 0;
+        recordDebugEvent({ phase: "debug-toggle", provider, simulatedLimit: Boolean(enabled) });
+      }
+      return getProviderStatus();
+    },
+    resetAllLimits() {
+      sttProviderCooldowns.sarvam = 0;
+      sttProviderCooldowns.google = 0;
+      sttProviderCooldowns.whisper = 0;
+      debugState.simulateLimits.sarvam = false;
+      debugState.simulateLimits.google = false;
+      debugState.simulateLimits.whisper = false;
+      debugState.history = [];
+      return getProviderStatus();
+    },
   };
 
   window.TFAITranslator = {
     hasValidCredentials,
+    getSttProviderChain,
+    getProviderStatus,
+    getGroqKeyStatus,
+    transcribeSpeechWithRouting,
+    transcribeWithSarvam,
+    transcribeWithGoogleCloud,
     transcribeWithWhisper,
     translateAudioToEnglishWithWhisper,
     translateWithOpusMT,
