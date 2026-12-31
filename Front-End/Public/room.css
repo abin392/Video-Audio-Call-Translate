@@ -1991,3 +1991,263 @@
     bottom: 136px;
   }
 }
+/* Real-time network speed label colors (0-100ms green, 101-500ms yellow, >500ms/offline red) */
+.room-telemetry-muted.is-good {
+  color: #22c55e;
+  font-weight: 500;
+}
+
+.room-telemetry-muted.is-medium {
+  color: #facc15;
+  font-weight: 500;
+}
+
+.room-telemetry-muted.is-poor {
+  color: #ef4444;
+  font-weight: 600;
+}
+
+/* Inline bottom-right network status badge next to mic icon (keeps top-left clear for Camera off) */
+.room-tile-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.room-tile-footer .room-net-tag {
+  position: static;
+  top: auto;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  margin: 0;
+  padding: 5px 9px;
+  font-size: 0.72rem;
+  line-height: 1;
+  backdrop-filter: blur(8px);
+}
+/* ==========================================================================
+   Professional Normal-Mode Video/Audio Tile Polish (Removes Heavy Black Shadow)
+   ========================================================================== */
+.room-shell:not(.is-fullscreen-mode) .room-video-tile {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  background: #0d1118;
+}
+
+.room-shell:not(.is-fullscreen-mode) .room-video-tile.is-speaking,
+.room-shell:not(.is-fullscreen-mode) .room-video-tile.is-live-speaking {
+  border-color: rgba(21, 195, 138, 0.85);
+  box-shadow: 0 0 0 1px rgba(21, 195, 138, 0.3), 0 8px 22px rgba(0, 0, 0, 0.24);
+}
+
+.room-shell:not(.is-fullscreen-mode) .room-tile-backdrop {
+  box-shadow: none;
+}
+
+/* Replace heavy dark lower-half shadow with a crisp, subtle bottom edge fade */
+.room-shell:not(.is-fullscreen-mode) .room-tile-gradient {
+  top: auto;
+  height: 76px;
+  background: linear-gradient(
+    to top,
+    rgba(8, 10, 16, 0.48) 0%,
+    rgba(8, 10, 16, 0.14) 55%,
+    rgba(8, 10, 16, 0) 100%
+  );
+  opacity: 0.9;
+}
+
+/* Crisp frosted-glass footer pills so names stay clear without heavy dark vignette */
+.room-shell:not(.is-fullscreen-mode) .room-name-pill {
+  background: rgba(11, 15, 23, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+}
+
+.room-shell:not(.is-fullscreen-mode) .room-mic-badge {
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+/* ==========================================================================
+   Top Nav Live Call Duration Badge (Host & Joined Members)
+   ========================================================================== */
+.room-pill-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: #eef2f7;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.room-pill-timer.is-running {
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(239, 68, 68, 0.28);
+  color: #f8fafc;
+}
+
+.room-pill-timer.is-waiting {
+  opacity: 0.65;
+}
+
+.room-timer-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #64748b;
+  flex-shrink: 0;
+}
+
+.room-pill-timer.is-running .room-timer-dot {
+  background: #ef4444;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.75);
+  animation: tfTimerPulse 1.6s ease-in-out infinite;
+}
+
+.room-timer-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes tfTimerPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+@media (max-width: 640px) {
+  .room-pill-timer {
+    padding: 5px 9px;
+    font-size: 0.74rem;
+    gap: 5px;
+  }
+}
+/* ==========================================================================
+   Top Nav Clone Voice Toggle & Setup Guidance Banner (Scoped)
+   ========================================================================== */
+.room-clone-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+}
+
+.room-clone-toggle:hover {
+  border-color: rgba(21, 195, 138, 0.45);
+  color: #ffffff;
+}
+
+.room-clone-toggle.is-on {
+  border-color: rgba(21, 195, 138, 0.65);
+  background: rgba(21, 195, 138, 0.14);
+  color: #15c38a;
+}
+
+.room-clone-switch {
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.35);
+  transition: background 0.2s ease;
+}
+
+.room-clone-toggle.is-on .room-clone-switch {
+  background: #15c38a;
+}
+
+.room-clone-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  transition: transform 0.2s ease;
+}
+
+.room-clone-toggle.is-on .room-clone-knob {
+  transform: translateX(12px);
+}
+
+.room-clone-notice {
+  position: fixed;
+  top: 68px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1050;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(15, 20, 30, 0.94);
+  border: 1px solid rgba(21, 195, 138, 0.35);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+  color: #f1f5f9;
+  font-size: 0.84rem;
+  line-height: 1.4;
+}
+
+.room-clone-notice-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #15c38a;
+  flex-shrink: 0;
+}
+
+.room-clone-notice-close {
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 1.15rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.room-clone-notice-close:hover {
+  color: #ffffff;
+}
+
+@media (max-width: 640px) {
+  .room-clone-toggle {
+    padding: 0 8px;
+    gap: 6px;
+    font-size: 0.72rem;
+  }
+}

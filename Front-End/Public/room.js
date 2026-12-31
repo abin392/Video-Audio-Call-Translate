@@ -7,9 +7,9 @@ const TRANSLATIONS = {
     invitePeople: "Invite people",
     chat: "Chat",
     people: "People",
-    lowLatency: "Low latency",
-    moderateLatency: "Moderate latency",
-    highLatency: "High latency",
+    lowLatency: "High speed",
+    moderateLatency: "Medium speed",
+    highLatency: "Offline",
     offlineLatency: "Offline",
     audioHigh: "Audio High",
     audioMedium: "Audio Medium",
@@ -43,10 +43,10 @@ const TRANSLATIONS = {
     invitePeople: "அழைக்கவும்",
     chat: "அரட்டை",
     people: "பங்கேற்பாளர்கள்",
-    lowLatency: "குறைந்த தாமதம்",
-    moderateLatency: "மிதமான தாமதம்",
-    highLatency: "அதிக தாமதம்",
-    offlineLatency: "இணையம் துண்டிக்கப்பட்டது",
+    lowLatency: "அதிக வேகம்",
+    moderateLatency: "மிதமான வேகம்",
+    highLatency: "ஆஃப்லைன்",
+    offlineLatency: "ஆஃப்லைன்",
     audioHigh: "ஒலி: அதிகம்",
     audioMedium: "ஒலி: மிதமானது",
     audioLow: "ஒலி: குறைவு",
@@ -94,6 +94,17 @@ function getCallLanguageMeta(code) {
 function getCurrentTime() {
   const now = new Date();
   return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+}
+
+function formatCallDuration(totalSeconds) {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 function triggerGlobalToast(message) {
@@ -448,6 +459,68 @@ function RoomApp() {
   const [runtimeConfigVersion, setRuntimeConfigVersion] = useState(0);
   const captionTimerRef = useRef(null);
   const recentSpeechIdsRef = useRef(new Set());
+  const [callElapsedSec, setCallElapsedSec] = useState(0);
+  const [cloneVoiceEnabled, setCloneVoiceEnabled] = useState(false);
+  const [cloneVoiceNotice, setCloneVoiceNotice] = useState("");
+  const cloneVoiceEnabledRef = useRef(false);
+  const cloneNoticeTimerRef = useRef(null);
+
+  useEffect(() => {
+    cloneVoiceEnabledRef.current = cloneVoiceEnabled;
+  }, [cloneVoiceEnabled]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setCloneVoiceEnabled(false);
+      setCloneVoiceNotice("");
+    }
+  }, [isOpen]);
+
+  const showCloneVoiceNotice = (msg) => {
+    setCloneVoiceNotice(msg);
+    clearTimeout(cloneNoticeTimerRef.current);
+    cloneNoticeTimerRef.current = setTimeout(() => {
+      setCloneVoiceNotice("");
+    }, 5500);
+  };
+
+  const handleToggleCloneVoice = () => {
+    if (cloneVoiceEnabled) {
+      setCloneVoiceEnabled(false);
+      showCloneVoiceNotice("Clone Voice off — using standard gender-matched voice.");
+      return;
+    }
+
+    let savedVoiceId = "";
+    let isEligible = false;
+    try {
+      const p = JSON.parse(localStorage.getItem("tfUserProfile") || "null");
+      savedVoiceId = String(p?.sarvamVoiceId || "").trim();
+      isEligible = Boolean(p?.voiceCloneEligible);
+    } catch {
+      savedVoiceId = "";
+      isEligible = false;
+    }
+
+    if (!savedVoiceId && !isEligible) {
+      setCloneVoiceEnabled(false);
+      showCloneVoiceNotice(
+        "Premium Voice Clone is not enabled for your email account. Standard gender-matched translation voice is active."
+      );
+      return;
+    }
+
+    if (!savedVoiceId) {
+      setCloneVoiceEnabled(false);
+      showCloneVoiceNotice(
+        "Voice clone is not set up yet. Go to the Home page, click your Profile, and open Voice Clone to record your 5-second voice."
+      );
+      return;
+    }
+
+    setCloneVoiceEnabled(true);
+    showCloneVoiceNotice("Clone Voice on — your translated speech will use your own voice.");
+  };
   const [networkLatency, setNetworkLatency] = useState({
     ms: null,
     source: "measuring",
@@ -614,6 +687,27 @@ function RoomApp() {
   }, []);
 
   
+
+  // Live call duration timer synced to when the Host enters until Host clicks Leave call
+  const callStartedAt =
+    rtcState.callStartedAt || rtcState.roomData?.callStartedAt || null;
+
+  useEffect(() => {
+    if (!isOpen || !callStartedAt) {
+      setCallElapsedSec(0);
+      return undefined;
+    }
+
+    const syncElapsed = () => {
+      setCallElapsedSec(
+        Math.max(0, Math.floor((Date.now() - callStartedAt) / 1000))
+      );
+    };
+
+    syncElapsed();
+    const timerId = setInterval(syncElapsed, 1000);
+    return () => clearInterval(timerId);
+  }, [isOpen, callStartedAt]);
 
   // Auto-scroll chat on new message
   useEffect(() => {
@@ -797,18 +891,29 @@ function RoomApp() {
         if (cancelled) return;
 
         let senderName = "Member";
+        let senderGender = "male";
+        let senderVoiceId = "";
         try {
           const p = JSON.parse(localStorage.getItem("tfUserProfile") || "null");
           senderName = p?.username || p?.email || "Member";
+          senderGender = p?.gender === "female" ? "female" : "male";
+          senderVoiceId = String(p?.sarvamVoiceId || "").trim();
         } catch {
           senderName = "Member";
+          senderGender = "male";
+          senderVoiceId = "";
         }
+
+        const useCloneVoice = Boolean(cloneVoiceEnabledRef.current && senderVoiceId);
 
         // 3. Broadcast to all connected room peers (Host + all joined Members) over WebRTC DataChannels
         const sentCount = window.TFWebRTC?.broadcastTranslatedSpeech?.({
           id: `${sessionState.myUid || "user"}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           senderUid: sessionState.myUid || "",
           senderName,
+          senderGender,
+          useCloneVoice,
+          senderVoiceId: useCloneVoice ? senderVoiceId : "",
           sourceLang: lang,
           sourceText,
           translations,
@@ -884,8 +989,28 @@ function RoomApp() {
 
       if (!spokenText) return;
 
-      console.info(`[TF-AI] Speaking (${myLang}) from ${payload.senderName || "Member"}:`, spokenText);
-      window.TFAITranslator?.speakTranslatedText(spokenText, myLang);
+      const peersNow = window.TFWebRTC?.getSessionState?.()?.peers || [];
+      const matchedPeer = peersNow.find(
+        (peer) => peer.uid === payload.senderUid || peer.uid === payload.fromUid
+      );
+      const speakerGender =
+        payload.senderGender === "female" || payload.senderGender === "male"
+          ? payload.senderGender
+          : matchedPeer?.gender === "female"
+            ? "female"
+            : "male";
+
+      const speakerCloneVoiceId = payload.useCloneVoice
+        ? String(payload.senderVoiceId || matchedPeer?.sarvamVoiceId || "").trim()
+        : "";
+
+      console.info(
+        `[TF-AI] Speaking (${myLang}, ${speakerCloneVoiceId ? "cloned-voice" : speakerGender}) from ${payload.senderName || "Member"}:`,
+        spokenText
+      );
+      window.TFAITranslator?.speakTranslatedText(spokenText, myLang, speakerGender, {
+        voiceId: speakerCloneVoiceId,
+      });
 
       setLiveCaption({
         senderName: payload.senderName || "Member",
@@ -1058,16 +1183,18 @@ function RoomApp() {
   };
 
   const latencyMs = networkLatency.ms;
-  const isOffline = networkLatency.source === "offline";
-  const latencyToneClass = isOffline
-    ? "is-poor"
-    : latencyMs === null
-      ? ""
-      : latencyMs <= 20
-        ? "is-good"
+  const isOffline =
+    networkLatency.source === "offline" ||
+    (typeof navigator !== "undefined" && navigator.onLine === false);
+  const isOver500 = latencyMs !== null && latencyMs > 500;
+  const latencyToneClass =
+    isOffline || isOver500
+      ? "is-poor"
+      : latencyMs === null
+        ? ""
         : latencyMs <= 100
-          ? "is-medium"
-          : "is-poor";
+          ? "is-good"
+          : "is-medium";
 
   const latencyDisplay = isOffline
     ? t.offlineLatency
@@ -1076,18 +1203,20 @@ function RoomApp() {
       : `${latencyMs} ms`;
 
   const latencyStatusLabel = isOffline
-    ? t.highLatency
-    : latencyMs === null || latencyMs <= 20
-      ? t.lowLatency
-      : latencyMs <= 100
-        ? t.moderateLatency
-        : t.highLatency;
+    ? ""
+    : isOver500
+      ? t.offlineLatency
+      : latencyMs === null
+        ? ""
+        : latencyMs <= 100
+          ? t.lowLatency
+          : t.moderateLatency;
 
   const liveLocalStream = rtcState.streamQuality || null;
   const fallbackQuality =
-    isOffline || (latencyMs !== null && latencyMs > 100)
+    isOffline || isOver500
       ? { video: "360p", codec: "Opus 16kHz" }
-      : latencyMs !== null && latencyMs > 20
+      : latencyMs !== null && latencyMs > 100
         ? { video: "460p", codec: "Opus 32kHz" }
         : { video: "1080p60", codec: "Opus 48kHz" };
 
@@ -1203,6 +1332,17 @@ function RoomApp() {
             <span>{t.encrypted}</span>
           </span>
 
+          <span
+            className={`room-pill room-pill-timer ${callStartedAt ? "is-running" : "is-waiting"}`}
+            title="Live call duration"
+            aria-label={`Call duration ${formatCallDuration(callElapsedSec)}`}
+          >
+            <span className="room-timer-dot" aria-hidden="true"></span>
+            <span className="room-timer-value">
+              {formatCallDuration(callElapsedSec)}
+            </span>
+          </span>
+
           
         </div>
 
@@ -1270,6 +1410,19 @@ function RoomApp() {
 
           <button
             type="button"
+            className={`room-clone-toggle ${cloneVoiceEnabled ? "is-on" : ""}`}
+            onClick={handleToggleCloneVoice}
+            aria-pressed={cloneVoiceEnabled}
+            title="Speak translations in your cloned voice"
+          >
+            <span className="room-clone-label">Clone Voice</span>
+            <span className="room-clone-switch" aria-hidden="true">
+              <span className="room-clone-knob"></span>
+            </span>
+          </button>
+
+          <button
+            type="button"
             className="room-pill room-pill-count"
             onClick={() => {
               setActiveTab("people");
@@ -1298,6 +1451,21 @@ function RoomApp() {
           </button>
         </div>
       </header>
+
+      {cloneVoiceNotice && (
+        <div className="room-clone-notice" role="status" aria-live="polite">
+          <span className="room-clone-notice-dot" aria-hidden="true"></span>
+          <span>{cloneVoiceNotice}</span>
+          <button
+            type="button"
+            className="room-clone-notice-close"
+            onClick={() => setCloneVoiceNotice("")}
+            aria-label="Dismiss notice"
+          >
+            &times;
+          </button>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <div className="room-main">
@@ -1379,25 +1547,6 @@ function RoomApp() {
                     <span className="room-cam-off-tag">{t.cameraOff}</span>
                   )}
 
-                  {!person.isLocal &&
-                    (person.networkStatus === "slow" ||
-                      person.networkStatus === "offline") && (
-                      <span
-                        className={`room-net-tag ${
-                          person.networkStatus === "offline"
-                            ? "is-offline"
-                            : "is-slow"
-                        } ${!person.camEnabled && !person.screenSharing ? "is-below-cam-tag" : ""}`}
-                      >
-                        <span className="room-net-tag-dot" aria-hidden="true"></span>
-                        <span>
-                          {person.networkStatus === "offline"
-                            ? t.networkOffline
-                            : t.slowNetwork}
-                        </span>
-                      </span>
-                    )}
-
                   {person.screenSharing && (
                     <span className="room-screen-banner">
                       {person.isLocal
@@ -1428,17 +1577,38 @@ function RoomApp() {
                       </span>
                     </div>
 
-                    {showMicBadge && (
-                      <span
-                        className={`room-mic-badge ${
-                          person.micState === "muted"
-                            ? "is-muted"
-                            : "is-active is-speaking-mic"
-                        }`}
-                      >
-                        <MicIcon muted={person.micState === "muted"} />
-                      </span>
-                    )}
+                    <div className="room-tile-footer-right">
+                      {!person.isLocal &&
+                        (person.networkStatus === "slow" ||
+                          person.networkStatus === "offline") && (
+                          <span
+                            className={`room-net-tag ${
+                              person.networkStatus === "offline"
+                                ? "is-offline"
+                                : "is-slow"
+                            }`}
+                          >
+                            <span className="room-net-tag-dot" aria-hidden="true"></span>
+                            <span>
+                              {person.networkStatus === "offline"
+                                ? t.networkOffline
+                                : t.slowNetwork}
+                            </span>
+                          </span>
+                        )}
+
+                      {showMicBadge && (
+                        <span
+                          className={`room-mic-badge ${
+                            person.micState === "muted"
+                              ? "is-muted"
+                              : "is-active is-speaking-mic"
+                          }`}
+                        >
+                          <MicIcon muted={person.micState === "muted"} />
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </article>
               );
@@ -1462,7 +1632,11 @@ function RoomApp() {
               <span className={`room-latency-strong ${latencyToneClass}`}>
                 {latencyDisplay}
               </span>
-              <span className="room-telemetry-muted">{latencyStatusLabel}</span>
+              {latencyStatusLabel && (
+                <span className={`room-telemetry-muted ${latencyToneClass}`}>
+                  {latencyStatusLabel}
+                </span>
+              )}
               <span className="room-telemetry-mono">
                 {isVoiceOnly
                   ? `${qualityProfile.codec} · Voice HD`

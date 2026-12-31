@@ -1932,3 +1932,703 @@ body {
     padding: 8px 8px 8px 12px;
   }
 }
+/* One-Time Gender Setup Modal (Scoped, non-destructive) */
+.gender-setup-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(6, 8, 13, 0.78);
+  backdrop-filter: blur(8px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+
+.gender-setup-overlay.is-visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.gender-setup-card {
+  width: 100%;
+  max-width: 390px;
+  padding: 26px 24px;
+  border-radius: 18px;
+  background: #12151f;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  text-align: center;
+}
+
+.gender-setup-title {
+  margin: 0 0 8px;
+  font-size: 1.2rem;
+  font-weight: 600;
+  color: #f2f4f8;
+}
+
+.gender-setup-sub {
+  margin: 0 0 20px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: #9ca3af;
+}
+
+.gender-setup-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.gender-setup-choice {
+  height: 46px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.03);
+  color: #d1d5db;
+  font-size: 0.95rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.gender-setup-choice:hover {
+  border-color: rgba(21, 195, 138, 0.5);
+  color: #ffffff;
+}
+
+.gender-setup-choice.is-selected {
+  border-color: #15c38a;
+  background: rgba(21, 195, 138, 0.16);
+  color: #15c38a;
+  font-weight: 600;
+}
+
+.gender-setup-save {
+  width: 100%;
+  justify-content: center;
+}
+/* ==========================================================================
+   Voice Clone Profile Menu Item & 7-Second Recorder Modal (Scoped)
+   ========================================================================== */
+.vc-dropdown-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #e5e7eb;
+  font-size: 0.88rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+
+.vc-dropdown-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+}
+
+.vc-status-pill {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.vc-status-pill.is-ready {
+  background: rgba(21, 195, 138, 0.16);
+  color: #15c38a;
+  border: 1px solid rgba(21, 195, 138, 0.35);
+}
+
+.vc-status-pill.is-pending {
+  background: rgba(250, 204, 21, 0.12);
+  color: #facc15;
+  border: 1px solid rgba(250, 204, 21, 0.3);
+}
+
+.vc-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1210;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(6, 8, 13, 0.82);
+  backdrop-filter: blur(8px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+
+.vc-modal-overlay.is-visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.vc-modal-card {
+  width: 100%;
+  max-width: 450px;
+  padding: 24px;
+  border-radius: 18px;
+  background: #11151f;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+  color: #f1f5f9;
+}
+
+.vc-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.vc-badge {
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(21, 195, 138, 0.14);
+  border: 1px solid rgba(21, 195, 138, 0.32);
+  color: #15c38a;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.vc-title {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.vc-close-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #94a3b8;
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.vc-close-btn:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.vc-sub {
+  margin: 0 0 14px;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: #9ca3af;
+}
+
+.vc-lang-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.vc-label {
+  font-size: 0.82rem;
+  color: #cbd5e1;
+  font-weight: 500;
+}
+
+.vc-select {
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #0b0e16;
+  color: #f1f5f9;
+  font-size: 0.84rem;
+}
+
+.vc-prompt-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 14px;
+}
+
+.vc-prompt-label {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 0.74rem;
+  color: #94a3b8;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.vc-prompt-text {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: #e2e8f0;
+}
+
+.vc-recorder-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 12px;
+}
+
+.vc-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.vc-progress-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #15c38a, #38bdf8);
+  transition: width 0.1s linear;
+}
+
+.vc-recorder-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.8rem;
+}
+
+.vc-timer {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  color: #15c38a;
+}
+
+.vc-state-text {
+  color: #94a3b8;
+}
+
+.vc-preview-audio {
+  width: 100%;
+  height: 36px;
+  margin-top: 10px;
+}
+
+.vc-preview-audio.is-hidden {
+  display: none;
+}
+
+.vc-consent-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: #9ca3af;
+  margin-bottom: 10px;
+  cursor: pointer;
+}
+
+.vc-consent-row input {
+  margin-top: 2px;
+  accent-color: #15c38a;
+}
+
+.vc-error-text {
+  min-height: 18px;
+  margin: 0 0 10px;
+  font-size: 0.8rem;
+  color: #f87171;
+}
+
+.vc-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.vc-btn-secondary {
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #f1f5f9;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.vc-btn-secondary:hover {
+  border-color: rgba(21, 195, 138, 0.55);
+  background: rgba(21, 195, 138, 0.12);
+}
+
+.vc-btn-secondary.is-recording {
+  border-color: rgba(239, 68, 68, 0.7);
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+}
+
+.vc-btn-save {
+  height: 44px;
+  justify-content: center;
+  font-size: 0.88rem;
+}
+
+.vc-skip-link {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 0.8rem;
+  padding: 6px 0 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.vc-skip-link:hover {
+  color: #e2e8f0;
+}
+/* ==========================================================================
+   Voice Clone Delete Trigger & Secure Name-Confirmation Modal (Scoped)
+   ========================================================================== */
+.vc-danger-zone {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  margin-bottom: 8px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(239, 68, 68, 0.07);
+  border: 1px solid rgba(239, 68, 68, 0.22);
+}
+
+.vc-danger-zone.is-hidden {
+  display: none;
+}
+
+.vc-danger-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vc-danger-title {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.vc-danger-sub {
+  font-size: 0.74rem;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vc-btn-delete-trigger {
+  flex-shrink: 0;
+  padding: 8px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+}
+
+.vc-btn-delete-trigger:hover {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(239, 68, 68, 0.75);
+  color: #ffffff;
+}
+
+.vc-delete-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1240;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(5, 7, 12, 0.86);
+  backdrop-filter: blur(10px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+
+.vc-delete-overlay.is-visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.vc-delete-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 22px;
+  border-radius: 18px;
+  background: #11151f;
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+  color: #f1f5f9;
+}
+
+.vc-delete-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.vc-delete-head-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.vc-delete-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #f87171;
+  font-size: 1.05rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.vc-delete-badge {
+  display: inline-block;
+  margin-bottom: 2px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #f87171;
+}
+
+.vc-delete-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.vc-delete-desc {
+  margin: 0 0 14px;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: #9ca3af;
+}
+
+.vc-delete-target-box {
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 12px;
+}
+
+.vc-delete-target-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 0.75rem;
+  color: #94a3b8;
+}
+
+.vc-delete-target-name {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 7px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  color: #fecaca;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.84rem;
+  user-select: all;
+}
+
+.vc-delete-input {
+  width: 100%;
+  height: 42px;
+  padding: 0 13px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #0b0e16;
+  color: #f8fafc;
+  font-size: 0.88rem;
+  outline: none;
+  box-sizing: border-box;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.vc-delete-input:focus {
+  border-color: rgba(239, 68, 68, 0.7);
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.16);
+}
+
+.vc-delete-error {
+  min-height: 18px;
+  margin: 8px 0 12px;
+  font-size: 0.78rem;
+  color: #f87171;
+}
+
+.vc-delete-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 10px;
+}
+
+.vc-btn-cancel {
+  height: 42px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.18s ease;
+}
+
+.vc-btn-cancel:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.vc-btn-danger-confirm {
+  height: 42px;
+  border-radius: 11px;
+  border: 1px solid rgba(239, 68, 68, 0.65);
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.18s ease, opacity 0.18s ease;
+}
+
+.vc-btn-danger-confirm:hover:not(:disabled) {
+  background: #ef4444;
+}
+
+.vc-btn-danger-confirm:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.vc-skip-link.is-hidden {
+  display: none;
+}
+/* ==========================================================================
+   RBAC Admin Profile Switch & Premium Voice Clone Lock Banner (Scoped)
+   ========================================================================== */
+.admin-switch-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  color: #a7f3d0;
+  text-decoration: none;
+  font-size: 0.88rem;
+  font-weight: 600;
+  transition: background 0.18s ease;
+}
+
+.admin-switch-item:hover {
+  background: rgba(21, 195, 138, 0.12);
+  color: #ffffff;
+}
+
+.admin-switch-item.is-hidden {
+  display: none;
+}
+
+.admin-switch-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(21, 195, 138, 0.16);
+  border: 1px solid rgba(21, 195, 138, 0.35);
+  color: #15c38a;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.vc-status-pill.is-locked {
+  background: rgba(167, 139, 250, 0.14);
+  color: #c4b5fd;
+  border: 1px solid rgba(167, 139, 250, 0.35);
+}
+
+.vc-locked-banner {
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  background: rgba(167, 139, 250, 0.1);
+  border: 1px solid rgba(167, 139, 250, 0.32);
+  color: #e2e8f0;
+}
+
+.vc-locked-banner strong {
+  display: block;
+  margin-bottom: 5px;
+  color: #c4b5fd;
+  font-size: 0.9rem;
+}
+
+.vc-locked-banner p {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.vc-locked-banner.is-hidden,
+#vcSetupControls.is-hidden {
+  display: none;
+}

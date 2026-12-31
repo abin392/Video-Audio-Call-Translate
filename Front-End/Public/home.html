@@ -6,6 +6,23 @@
   <meta name="theme-color" content="#0a0b0e">
   <meta name="msapplication-TileColor" content="#0a0b0e">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+
+  <!-- WhatsApp / Social Link Preview Card using existing TF logo -->
+  <meta name="description" content="Join an HD encrypted video & audio room with real-time multilingual AI translation on TF Studio." />
+  <meta property="og:site_name" content="TF Studio" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://tf-studio-a8bb0.web.app/home.html" />
+  <meta property="og:title" content="TF Studio — HD Encrypted Room Invite" />
+  <meta property="og:description" content="Tap to join this encrypted HD video & voice call on TF Studio." />
+  <meta property="og:image" content="https://tf-studio-a8bb0.web.app/img/TF%20logo.png" />
+  <meta property="og:image:secure_url" content="https://tf-studio-a8bb0.web.app/img/TF%20logo.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:alt" content="TF Studio Logo" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="TF Studio — HD Encrypted Room Invite" />
+  <meta name="twitter:description" content="Tap to join this encrypted HD video & voice call on TF Studio." />
+  <meta name="twitter:image" content="https://tf-studio-a8bb0.web.app/img/TF%20logo.png" />
+  
   <link rel="icon" type="image/png" href="img/TF circle logo.png">
   <link rel="apple-touch-icon" href="img/TF circle logo.png">
   <title>TF — Create a New Room</title>
@@ -78,6 +95,20 @@
                 <path fill="#EA4335" d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1C6.23 6.87 8.88 4.76 12 4.76Z"/>
               </svg>
               <span>Sync Google photo</span>
+            </button>
+
+            <a
+          href="admin.html"
+          id="switchToAdminLink"
+          class="dropdown-item admin-switch-item is-hidden"
+        >
+          <span>Switch to Admin Panel</span>
+          <span class="admin-switch-pill">Admin</span>
+        </a>
+
+        <button type="button" id="openVoiceCloneMenuBtn" class="dropdown-item vc-dropdown-item">
+               <span class="vc-dropdown-label">Voice Clone</span>
+               <span id="voiceCloneStatusBadge" class="vc-status-pill is-pending">Set up</span>
             </button>
 
             <button type="button" class="profile-logout-btn" id="logoutBtn" role="menuitem">
@@ -614,6 +645,184 @@
       <p id="hostReminderText" class="host-reminder-text"></p>
     </div>
     <button type="button" id="closeHostReminderBtn" class="host-reminder-close" aria-label="Dismiss reminder">&times;</button>
+  </div>
+
+  <!-- One-Time Gender Setup Modal (Shown only if Firestore users doc has no gender yet) -->
+  <div
+    id="genderSetupModal"
+    class="gender-setup-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-hidden="true"
+    aria-labelledby="genderSetupTitle"
+  >
+    <div class="gender-setup-card">
+      <h3 id="genderSetupTitle" class="gender-setup-title">Select your gender</h3>
+      <p class="gender-setup-sub">
+        Used to automatically match your Male or Female AI translation voice during calls.
+      </p>
+      <div class="gender-setup-options" role="radiogroup" aria-label="Select your gender">
+        <button type="button" class="gender-setup-choice" data-gender="male">Male</button>
+        <button type="button" class="gender-setup-choice" data-gender="female">Female</button>
+      </div>
+      <button type="button" id="saveGenderSetupBtn" class="btn-primary gender-setup-save" disabled>
+        Continue
+      </button>
+    </div>
+  </div>
+
+  <!-- 7-Second Personal Voice Clone Setup Modal -->
+  <div
+    id="voiceCloneModal"
+    class="vc-modal-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-hidden="true"
+    aria-labelledby="vcModalTitle"
+  >
+    <div class="vc-modal-card">
+      <div class="vc-modal-header">
+        <div>
+          <span class="vc-badge">AI Voice Clone · 7s Sample (Min 5s Speech)</span>
+          <h3 id="vcModalTitle" class="vc-title">Clone your voice for live calls</h3>
+        </div>
+        <button type="button" id="closeVoiceCloneModalBtn" class="vc-close-btn" aria-label="Close">
+          &times;
+        </button>
+      </div>
+
+      <p class="vc-sub">
+        Record 5 seconds of your natural voice in a quiet room. When you enable
+        <strong>Clone Voice</strong> during a call, translated speech plays in your own voice.
+      </p>
+
+      <div id="vcLockedBanner" class="vc-locked-banner is-hidden" role="status">
+        <strong>Premium Voice Clone Required</strong>
+        <p>
+          Your email account is not currently eligible for AI Voice Cloning. Contact the TF Studio administrator to unlock access—standard gender-matched translation voices remain active for all calls.
+        </p>
+      </div>
+
+      <div id="vcSetupControls">
+      <div class="vc-lang-row">
+        <label for="vcLangSelect" class="vc-label">Recording language</label>
+        <select id="vcLangSelect" class="vc-select">
+          <option value="en-IN">English (en-IN)</option>
+          <option value="ta-IN">Tamil (ta-IN)</option>
+          <option value="hi-IN">Hindi (hi-IN)</option>
+          <option value="ml-IN">Malayalam (ml-IN)</option>
+        </select>
+      </div>
+
+      <div class="vc-prompt-box">
+        <span class="vc-prompt-label">Read aloud clearly for 5 seconds:</span>
+        <p id="vcSampleScript" class="vc-prompt-text">
+          "Hello everyone, welcome to my TF Studio room. I am recording this short voice sample for clear live call translation."
+        </p>
+      </div>
+
+      <div class="vc-recorder-box">
+        <div class="vc-progress-track">
+          <div id="vcProgressFill" class="vc-progress-fill"></div>
+        </div>
+        <div class="vc-recorder-meta">
+          <span id="vcTimerText" class="vc-timer">0.0s / 7.0s</span>
+          <span id="vcStateText" class="vc-state-text">Ready to record</span>
+        </div>
+        <audio id="vcPreviewAudio" class="vc-preview-audio is-hidden" controls></audio>
+      </div>
+
+      <label class="vc-consent-row">
+        <input type="checkbox" id="vcConsentCheckbox" checked>
+        <span>I confirm this is my own voice and consent to creating my AI voice clone.</span>
+      </label>
+
+      <p id="vcErrorText" class="vc-error-text" role="alert"></p>
+
+      <div class="vc-actions">
+        <button type="button" id="vcRecordBtn" class="vc-btn-secondary">
+          Record 5s Voice
+        </button>
+        <button type="button" id="vcSaveBtn" class="btn-primary vc-btn-save" disabled>
+          Save Voice Clone
+        </button>
+      </div>
+
+      </div>
+
+      <div id="vcDangerZone" class="vc-danger-zone is-hidden">
+        <div class="vc-danger-info">
+          <span class="vc-danger-title">Saved voice clone</span>
+          <span id="vcActiveCloneName" class="vc-danger-sub">Active profile voice</span>
+        </div>
+        <button type="button" id="vcOpenDeleteBtn" class="vc-btn-delete-trigger">
+          Delete Voice
+        </button>
+      </div>
+
+      <button type="button" id="vcSkipBtn" class="vc-skip-link">
+        Skip for now (use gender voice)
+      </button>
+    </div>
+  </div>
+
+  <!-- Secure Delete Voice Clone Confirmation Modal -->
+  <div
+    id="deleteVoiceCloneModal"
+    class="vc-delete-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-hidden="true"
+    aria-labelledby="vcDeleteModalTitle"
+  >
+    <div class="vc-delete-card">
+      <div class="vc-delete-head">
+        <div class="vc-delete-head-left">
+          <span class="vc-delete-icon" aria-hidden="true">!</span>
+          <div>
+            <span class="vc-delete-badge">Permanent Action</span>
+            <h3 id="vcDeleteModalTitle" class="vc-delete-title">Delete your voice clone?</h3>
+          </div>
+        </div>
+        <button
+          type="button"
+          id="closeDeleteVoiceCloneBtn"
+          class="vc-close-btn"
+          aria-label="Close delete confirmation"
+        >
+          &times;
+        </button>
+      </div>
+
+      <p class="vc-delete-desc">
+        This permanently removes your cloned voice from Sarvam AI and your TF Studio account. Calls will automatically use your standard gender-matched voice until you record again.
+      </p>
+
+      <div class="vc-delete-target-box">
+        <span class="vc-delete-target-label">Type this voice clone user name to confirm:</span>
+        <strong id="vcDeleteTargetName" class="vc-delete-target-name">TF User</strong>
+      </div>
+
+      <input
+        type="text"
+        id="vcDeleteConfirmInput"
+        class="vc-delete-input"
+        placeholder="Enter exact user name"
+        autocomplete="off"
+        spellcheck="false"
+      />
+
+      <p id="vcDeleteErrorText" class="vc-delete-error" role="alert"></p>
+
+      <div class="vc-delete-actions">
+        <button type="button" id="vcCancelDeleteBtn" class="vc-btn-cancel">
+          Cancel
+        </button>
+        <button type="button" id="vcConfirmDeleteBtn" class="vc-btn-danger-confirm" disabled>
+          Delete Voice Clone
+        </button>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

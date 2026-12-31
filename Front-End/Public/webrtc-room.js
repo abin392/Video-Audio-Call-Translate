@@ -151,6 +151,7 @@ const session = {
   roomData: null,
   myUid: null,
   pinProof: "",
+  callStartedAt: null,
   localStream: null,
   screenStream: null,
   screenSharing: false,
@@ -200,6 +201,7 @@ export function getSessionState() {
     roomData: session.roomData,
     myUid: session.myUid,
     pinProof: session.pinProof,
+    callStartedAt: session.callStartedAt,
     localStream: session.localStream,
     screenStream: session.screenStream,
     screenSharing: session.screenSharing,
@@ -223,6 +225,8 @@ export function getSessionState() {
         uid,
         name: entry.info?.name || "Guest",
         photoURL: entry.info?.photoURL || "",
+        gender: entry.info?.gender || "male",
+        sarvamVoiceId: entry.info?.sarvamVoiceId || "",
         audioEnabled: entry.info?.audioEnabled !== false,
         videoEnabled: entry.info?.videoEnabled !== false,
         screenSharing: Boolean(entry.info?.screenSharing),
@@ -304,6 +308,18 @@ function setupPeerDataChannel(remoteUid, entry, channel) {
         // Ignore transient channel errors
       }
     }
+    if (isLocalHost && session.callStartedAt) {
+      try {
+        channel.send(
+          JSON.stringify({
+            type: "call-timer",
+            elapsedMs: Math.max(0, Date.now() - session.callStartedAt),
+          })
+        );
+      } catch {
+        // Ignore transient channel errors
+      }
+    }
     try {
       channel.send(
         JSON.stringify({
@@ -329,6 +345,16 @@ function setupPeerDataChannel(remoteUid, entry, channel) {
 
       if (data.type === "room-ended" && senderIsHost) {
         handleHostEndedRoom();
+        return;
+      }
+
+      if (
+        data.type === "call-timer" &&
+        senderIsHost &&
+        typeof data.elapsedMs === "number"
+      ) {
+        session.callStartedAt = Date.now() - Math.max(0, data.elapsedMs);
+        notifyListeners();
         return;
       }
 
@@ -704,6 +730,11 @@ export async function joinSecureRoom({
       name: profile.username || user.displayName || user.email || "TF Member",
       email: profile.email || user.email || "",
       photoURL: profile.photoURL || user.photoURL || "",
+      gender:
+        profile.gender === "female" || profile.gender === "male"
+          ? profile.gender
+          : "male",
+      sarvamVoiceId: String(profile.sarvamVoiceId || "").trim(),
       pinProof,
       sessionNonce: generateSecureToken(4),
       audioEnabled: hasAudioTrack,
@@ -724,19 +755,46 @@ export async function joinSecureRoom({
     throw err;
   }
 
+  const isHostJoining = info.room?.hostUid === user.uid;
+  let initialCallStartedAt =
+    typeof info.room?.callStartedAt === "number" && info.room.callStartedAt > 0
+      ? info.room.callStartedAt
+      : null;
+
+  if (isHostJoining && !initialCallStartedAt) {
+    initialCallStartedAt = Date.now();
+    updateDoc(doc(db, "rooms", roomId), {
+      callStartedAt: initialCallStartedAt,
+    }).catch(() => {});
+  }
+
   session.roomId = roomId;
-  session.roomData = info.room;
+  session.roomData = initialCallStartedAt
+    ? { ...info.room, callStartedAt: initialCallStartedAt }
+    : info.room;
   session.myUid = user.uid;
   session.pinProof = pinProof;
+  session.callStartedAt = initialCallStartedAt;
   session.localStream = localStream;
   session.audioEnabled = hasAudioTrack;
   session.videoEnabled = hasVideoTrack;
 
-  // Listen for host ending the room so all joined members close automatically
+  // Listen for host ending the room or starting the call timer
   session.unsubRoom = onSnapshot(doc(db, "rooms", roomId), (roomSnap) => {
     if (!session.roomId || session.endingInProgress) return;
     if (!roomSnap.exists() || roomSnap.data()?.active === false) {
       handleHostEndedRoom();
+      return;
+    }
+    const latestRoom = roomSnap.data();
+    session.roomData = latestRoom;
+    if (
+      !session.callStartedAt &&
+      typeof latestRoom?.callStartedAt === "number" &&
+      latestRoom.callStartedAt > 0
+    ) {
+      session.callStartedAt = latestRoom.callStartedAt;
+      notifyListeners();
     }
   });
 
@@ -893,6 +951,7 @@ export async function leaveSecureRoom() {
   session.roomData = null;
   session.myUid = null;
   session.pinProof = "";
+  session.callStartedAt = null;
   session.handRaised = false;
   session.networkStatus = "good";
   session.networkMs = null;
@@ -1483,10 +1542,10 @@ const NETWORK_QUALITY_PROFILES = {
 };
 
 function resolveNetworkProfile(ms, isOffline = false) {
-  if (isOffline || (typeof ms === "number" && ms > 100)) {
+  if (isOffline || (typeof ms === "number" && ms > 500)) {
     return NETWORK_QUALITY_PROFILES.low;
   }
-  if (typeof ms === "number" && ms > 20) {
+  if (typeof ms === "number" && ms > 100) {
     return NETWORK_QUALITY_PROFILES.medium;
   }
   return NETWORK_QUALITY_PROFILES.high;

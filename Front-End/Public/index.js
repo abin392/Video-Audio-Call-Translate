@@ -97,12 +97,14 @@ async function updateLastLoginByUid(uid, extraFields = {}) {
   const userQuery = query(collection(db, "users"), where("uid", "==", uid));
   const snapshot = await getDocs(userQuery);
   if (!snapshot.empty) {
+    const existingData = snapshot.docs[0].data() || {};
     await updateDoc(snapshot.docs[0].ref, {
       lastLoginAt: serverTimestamp(),
       ...extraFields,
     });
+    return existingData;
   }
-  return !snapshot.empty;
+  return null;
 }
 
 // Client-side AES-GCM-256 encryption with PBKDF2-SHA256 key derivation
@@ -178,6 +180,12 @@ function initAuthPage() {
 
   const signUpForm = document.getElementById("signUpForm");
   const fullNameInput = document.getElementById("fullNameInput");
+
+  function getSelectedSignUpGender() {
+    const checked = document.querySelector('input[name="signUpGender"]:checked');
+    const val = String(checked?.value || "").trim().toLowerCase();
+    return val === "male" || val === "female" ? val : "";
+  }
   const signUpEmail = document.getElementById("signUpEmail");
   const sendEmailOtpBtn = document.getElementById("sendEmailOtpBtn");
   const emailSpamNotice = document.getElementById("emailSpamNotice");
@@ -629,13 +637,17 @@ function initAuthPage() {
       const userCredential = await signInWithEmailAndPassword(auth, email, password);
 
       // Update last login timestamp and ensure email is indexed in emailLookup
-      await updateLastLoginByUid(userCredential.user.uid);
+      const existingUserData = await updateLastLoginByUid(userCredential.user.uid);
       await registerEmailInDb(userCredential.user.email || email, userCredential.user.uid);
 
       cacheUserProfile({
-        username: userCredential.user.displayName || email.split("@")[0],
+        username:
+          existingUserData?.username ||
+          userCredential.user.displayName ||
+          email.split("@")[0],
         email: userCredential.user.email || email,
-        photoURL: userCredential.user.photoURL || "",
+        photoURL: existingUserData?.photoURL || userCredential.user.photoURL || "",
+        gender: existingUserData?.gender || "",
       });
 
       setAuthLoaderSuccess("Signed in!", "Opening your TF Studio workspace...");
@@ -662,9 +674,16 @@ function initAuthPage() {
     const password = signUpPassword.value;
     const submitBtn = signUpForm.querySelector('button[type="submit"]');
 
+    const selectedGender = getSelectedSignUpGender();
+
     if (!fullName) {
       fullNameInput.focus();
       showToast("Please enter your full name.");
+      return;
+    }
+
+    if (!selectedGender) {
+      showToast("Please select your gender (Male or Female).");
       return;
     }
 
@@ -755,6 +774,7 @@ function initAuthPage() {
         uid: user.uid,
         username: fullName,
         email,
+        gender: selectedGender,
         dateOfSignUp: getFormattedSignUpDate(),
         encryptedProfile,
         emailOtpVerified: true,
@@ -770,6 +790,7 @@ function initAuthPage() {
         username: fullName,
         email,
         photoURL: user.photoURL || "",
+        gender: selectedGender,
       });
 
       setAuthLoaderSuccess(
@@ -1019,19 +1040,28 @@ function initAuthPage() {
         user.uid
       );
 
-      const existingUserUpdated = await updateLastLoginByUid(
+      const selectedGender = getSelectedSignUpGender();
+      const existingUserData = await updateLastLoginByUid(
         user.uid,
         googlePhotoURL ? { photoURL: googlePhotoURL } : {}
       );
 
-      if (!existingUserUpdated) {
+      let resolvedGender = existingUserData?.gender || "";
+      if (existingUserData && !resolvedGender && selectedGender) {
+        await updateLastLoginByUid(user.uid, { gender: selectedGender });
+        resolvedGender = selectedGender;
+      }
+
+      if (!existingUserData) {
         const googleName = user.displayName || "TF User";
+        resolvedGender = selectedGender;
         await saveUserDocByUsername(googleName, user.uid, {
           uid: user.uid,
           username: googleName,
           email: user.email || "",
           phoneNo: user.phoneNumber || "",
           photoURL: googlePhotoURL,
+          gender: resolvedGender,
           dateOfSignUp: getFormattedSignUpDate(),
           encryptedProfile,
           authProvider: "google",
@@ -1043,9 +1073,10 @@ function initAuthPage() {
       await registerEmailInDb(user.email, user.uid);
 
       cacheUserProfile({
-        username: user.displayName || "TF User",
+        username: existingUserData?.username || user.displayName || "TF User",
         email: user.email || "",
         photoURL: googlePhotoURL,
+        gender: resolvedGender,
       });
 
       setAuthLoaderSuccess(

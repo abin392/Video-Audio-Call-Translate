@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TF Studio — Admin Control Panel</title>
+  <link rel="icon" type="image/png" href="img/TF logo.png" />
+  <link rel="stylesheet" href="admin.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" defer></script>
+</head>
+<body>
+  <!-- RBAC Verification Splash (Prevents UI flash before abinr392@gmail.com is verified) -->
+  <div id="adminAuthGate" class="admin-auth-gate" role="status" aria-live="polite">
+    <div class="admin-auth-card">
+      <img src="img/TF logo.png" alt="TF Studio Logo" class="admin-gate-logo" />
+      <div class="admin-spinner" aria-hidden="true"></div>
+      <p id="adminGateText">Verifying administrator access...</p>
+    </div>
+  </div>
+
+  <div id="adminAppShell" class="admin-shell is-hidden">
+    <!-- Top Navigation -->
+    <header class="admin-topbar">
+      <div class="admin-brand-group">
+        <img src="img/TF logo.png" alt="TF Studio" class="admin-logo" />
+        <div>
+          <div class="admin-title-row">
+            <h1 class="admin-brand-title">TF Studio</h1>
+            <span class="admin-rbac-badge">RBAC · Admin</span>
+          </div>
+          <p class="admin-brand-sub">Real-time Users, API Quotas &amp; Premium Voice Clone Control</p>
+        </div>
+      </div>
+
+      <div class="admin-topbar-right">
+        <span class="admin-live-pill" title="Connected to Firestore real-time updates">
+          <span class="admin-live-dot" aria-hidden="true"></span>
+          <span>Live Sync</span>
+        </span>
+
+        <!-- Profile Menu with Switch to Home Page -->
+        <div class="admin-profile-wrap" id="adminProfileWrap">
+          <button
+            type="button"
+            id="adminProfileBtn"
+            class="admin-profile-btn"
+            aria-haspopup="true"
+            aria-expanded="false"
+          >
+            <span id="adminNavAvatar" class="admin-avatar">AR</span>
+            <span class="admin-profile-meta">
+              <span id="adminNavName" class="admin-profile-name">Admin</span>
+              <span class="admin-profile-role">Super Admin</span>
+            </span>
+            <svg class="admin-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+
+          <div id="adminProfileDropdown" class="admin-dropdown" role="menu">
+            <div class="admin-dropdown-header">
+              <span id="adminDropAvatar" class="admin-avatar is-lg">AR</span>
+              <div class="admin-dropdown-info">
+                <strong id="adminDropName">Admin</strong>
+                <span id="adminDropEmail"></span>
+              </div>
+            </div>
+
+            <div class="admin-dropdown-divider"></div>
+
+            <a href="home.html" class="admin-dropdown-item is-switch" role="menuitem">
+              <span>Switch to Home Page</span>
+              <span class="admin-switch-tag">Rooms</span>
+            </a>
+
+            <button type="button" id="adminLogoutBtn" class="admin-dropdown-item is-danger" role="menuitem">
+              <span>Sign out</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="admin-main">
+      <!-- KPI Summary Row -->
+      <section class="admin-kpi-grid" aria-label="Platform Overview">
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Total Website Users</span>
+            <span class="kpi-chip is-green">Live</span>
+          </div>
+          <div id="kpiTotalUsers" class="kpi-value">0</div>
+          <p id="kpiUsersSub" class="kpi-sub">Registered accounts in Firestore</p>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">New Signups (Last 7 Days)</span>
+            <span id="kpiGrowthPct" class="kpi-chip is-blue">+0</span>
+          </div>
+          <div id="kpiNewUsers7d" class="kpi-value">0</div>
+          <p id="kpiNewUsers30d" class="kpi-sub">0 accounts in last 30 days</p>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">API Keys at Limit</span>
+            <span id="kpiApiHealthChip" class="kpi-chip is-green">All Healthy</span>
+          </div>
+          <div id="kpiLimitReachedCount" class="kpi-value">0 / 4</div>
+          <p id="kpiApiCallsSub" class="kpi-sub">0 tracked real-time API calls</p>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Premium Voice Clones</span>
+            <span class="kpi-chip is-purple">Sarvam</span>
+          </div>
+          <div id="kpiVoiceClonesCount" class="kpi-value">0</div>
+          <p id="kpiEligibleEmailsSub" class="kpi-sub">0 eligible email accounts</p>
+        </article>
+      </section>
+
+      <!-- User Account Growth Chart Section -->
+      <section class="admin-panel" aria-labelledby="growthChartHeading">
+        <div class="panel-header">
+          <div>
+            <h2 id="growthChartHeading" class="panel-title">User Account Creation Growth</h2>
+            <p class="panel-sub">Real-time account registrations tracked from Firestore <code>users</code></p>
+          </div>
+          <div class="chart-range-group" role="group" aria-label="Chart timeframe">
+            <button type="button" class="range-btn is-active" data-range="7d">7 Days</button>
+            <button type="button" class="range-btn" data-range="30d">30 Days</button>
+            <button type="button" class="range-btn" data-range="monthly">Monthly</button>
+          </div>
+        </div>
+
+        <div class="chart-stage">
+          <canvas id="userGrowthCanvas"></canvas>
+        </div>
+      </section>
+
+      <!-- All API Keys Usage & Live Limit Status Container -->
+      <section class="admin-panel" aria-labelledby="apiKeysHeading">
+        <div class="panel-header">
+          <div>
+            <h2 id="apiKeysHeading" class="panel-title">All API Keys Usage &amp; Live Limit Monitor</h2>
+            <p class="panel-sub">
+              Live status from <code>appConfig/apiUsageStatus</code> · Shows <strong>Active</strong> or
+              <strong>Limit Completed</strong> (HTTP <code>402</code> / <code>429</code> or cap reached)
+            </p>
+          </div>
+          <button type="button" id="resetAllLimitsBtn" class="btn-outline-sm">
+            Reset All Limit Flags
+          </button>
+        </div>
+
+        <div id="apiCardsGrid" class="api-cards-grid">
+          <!-- Populated in real time by admin.js -->
+        </div>
+      </section>
+
+      <!-- Premium Voice Clone Container -->
+      <section class="admin-panel" aria-labelledby="voiceCloneAdminHeading">
+        <div class="panel-header">
+          <div>
+            <span class="premium-eyebrow">Premium Feature Access Control</span>
+            <h2 id="voiceCloneAdminHeading" class="panel-title">Premium Voice Clone Manager</h2>
+            <p class="panel-sub">
+              Only emails added below can record and activate a Sarvam AI Voice Clone on <code>home.html</code>.
+            </p>
+          </div>
+        </div>
+
+        <div class="vc-admin-layout">
+          <!-- Left: Email Eligibility Allowlist -->
+          <div class="vc-allowlist-box">
+            <h3 class="sub-section-title">Eligible Email Accounts</h3>
+            <p class="sub-section-note">
+              Add a user email to unlock Voice Cloning. Users not on this list are blocked on both UI and Firestore rules.
+            </p>
+
+            <form id="addEligibleEmailForm" class="vc-email-form" novalidate>
+              <input
+                type="email"
+                id="eligibleEmailInput"
+                class="admin-input"
+                placeholder="Enter user email (e.g. member@gmail.com)"
+                autocomplete="off"
+                required
+              />
+              <button type="submit" id="addEligibleEmailBtn" class="btn-accent">
+                Add Eligible Email
+              </button>
+            </form>
+            <p id="eligibleEmailFeedback" class="form-feedback" role="status"></p>
+
+            <div class="vc-list-header">
+              <span>Approved Emails</span>
+              <span id="eligibleCountBadge" class="count-pill">0</span>
+            </div>
+            <div id="eligibleEmailList" class="eligible-email-list">
+              <!-- Populated in real time by admin.js -->
+            </div>
+          </div>
+
+          <!-- Right: Already Created Voice Clone Users Detail Cards -->
+          <div class="vc-clones-box">
+            <div class="vc-list-header">
+              <h3 class="sub-section-title">Created Voice Clone Users</h3>
+              <span id="createdClonesCountBadge" class="count-pill is-green">0 active</span>
+            </div>
+
+            <div id="clonedUsersGrid" class="cloned-users-grid">
+              <!-- Populated in real time by admin.js -->
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Secure Change API Key Modal (RBAC Admin Only) -->
+  <div id="changeApiKeyModal" class="admin-modal-overlay" role="dialog" aria-modal="true" aria-hidden="true">
+    <div class="admin-modal-card">
+      <div class="admin-modal-head">
+        <h3 id="changeKeyTitle">Change API Key</h3>
+        <button type="button" id="closeChangeKeyModal" class="modal-close-btn" aria-label="Close">&times;</button>
+      </div>
+      <form id="changeApiKeyForm" autocomplete="off">
+        <input type="hidden" id="changeKeyProvider" />
+        <p id="changeKeyCurrentMask" class="key-modal-current">Current key: —</p>
+
+        <label for="newApiKeyInput" class="modal-label">New API Key</label>
+        <div class="key-input-wrap">
+          <input
+            type="password"
+            id="newApiKeyInput"
+            class="admin-input key-input-field"
+            placeholder="Paste new API key"
+            autocomplete="new-password"
+            spellcheck="false"
+            required
+          />
+          <button type="button" id="toggleKeyVisibilityBtn" class="key-visibility-btn">
+            Show
+          </button>
+        </div>
+        <p id="changeKeyHint" class="key-modal-hint"></p>
+        <p id="changeKeyError" class="form-feedback is-error" role="alert"></p>
+
+        <div class="admin-modal-actions">
+          <button type="button" id="cancelChangeKeyBtn" class="btn-outline-sm">Cancel</button>
+          <button type="submit" id="saveNewApiKeyBtn" class="btn-accent">Save API Key</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="adminToast" class="admin-toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="admin.js"></script>
+</body>
+</html>

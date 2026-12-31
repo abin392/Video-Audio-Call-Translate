@@ -15,7 +15,10 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
   collection,
+  doc,
+  getDoc,
   getDocs,
+  onSnapshot,
   query,
   updateDoc,
   where,
@@ -632,11 +635,15 @@ function initHomePage() {
         hostName: activeUserProfile.username,
       });
 
-      window.__tfActiveCreatedRoom = created;
-      currentRoomUrl = created.roomUrl;
+      const publicRoomUrl = created.roomId
+        ? `https://tf-studio-a8bb0.web.app/home.html?room=${encodeURIComponent(created.roomId)}`
+        : created.roomUrl;
+
+      window.__tfActiveCreatedRoom = { ...created, roomUrl: publicRoomUrl };
+      currentRoomUrl = publicRoomUrl;
       passRoomTitle.textContent = created.roomName;
-      generatedLinkText.textContent = created.roomUrl;
-      generatedLinkText.title = created.roomUrl;
+      generatedLinkText.textContent = publicRoomUrl;
+      generatedLinkText.title = publicRoomUrl;
       syncPassPinDisplay();
 
       if (created.isScheduled && created.scheduledAt && auth.currentUser) {
@@ -699,30 +706,35 @@ function initHomePage() {
 
   // Share link
   shareLinkBtn.addEventListener("click", async () => {
-    const pinInfo = requirePasscodeToggle.checked
-      ? ` (PIN: ${getPinValue()})`
-      : "";
+    const roomTitle = passRoomTitle.textContent.trim() || "TF Room";
     const createdRoom = window.__tfActiveCreatedRoom;
-    const scheduleInfo =
-      createdRoom?.isScheduled && createdRoom?.scheduledAt
-        ? ` · Scheduled for ${formatScheduleDateTime(createdRoom.scheduledAt)}`
-        : "";
-    const shareText = `Join "${passRoomTitle.textContent}" on TF${scheduleInfo}${pinInfo}: ${currentRoomUrl}`;
+    const detailLines = [`You're invited to join "${roomTitle}" on TF Studio (HD Encrypted Call).`];
+
+    if (createdRoom?.isScheduled && createdRoom?.scheduledAt) {
+      detailLines.push(`Scheduled: ${formatScheduleDateTime(createdRoom.scheduledAt)}`);
+    }
+    if (requirePasscodeToggle.checked) {
+      detailLines.push(`Room PIN: ${getPinValue()}`);
+    }
+    detailLines.push("Tap the link below to join:");
+
+    const inviteBody = detailLines.join("\n");
 
     if (navigator.share) {
       try {
+        // Keep currentRoomUrl ONLY in `url` (never inside `text`) so WhatsApp shows strictly ONE link
         await navigator.share({
-          title: passRoomTitle.textContent,
-          text: shareText,
+          title: `TF Studio · ${roomTitle}`,
+          text: inviteBody,
           url: currentRoomUrl,
         });
         return;
-      } catch {
-        // Fallback to copy if user dismisses native share sheet
+      } catch (err) {
+        if (err?.name === "AbortError") return;
       }
     }
 
-    copyToClipboard(shareText, "Room invite copied.");
+    copyToClipboard(`${inviteBody}\n${currentRoomUrl}`, "Room invite copied.");
   });
 
   // Copy PIN
@@ -1267,7 +1279,586 @@ function initHomePage() {
   const hostNameLabel = document.getElementById("hostNameLabel");
   const syncGooglePhotoBtn = document.getElementById("syncGooglePhotoBtn");
   const logoutBtn = document.getElementById("logoutBtn");
-  let activeUserProfile = { username: "TF User", email: "", photoURL: "" };
+  const switchToAdminLink = document.getElementById("switchToAdminLink");
+  const vcLockedBanner = document.getElementById("vcLockedBanner");
+  const vcSetupControls = document.getElementById("vcSetupControls");
+  let unsubVoiceCloneAccess = null;
+
+  let activeUserProfile = {
+    username: "TF User",
+    email: "",
+    photoURL: "",
+    gender: "",
+    sarvamVoiceId: "",
+    voiceCloneLang: "en-IN",
+    voiceCloneEligible: false,
+    isAdmin: false,
+  };
+
+  // One-time gender modal controls for Google / existing users missing users.gender
+  const genderSetupModal = document.getElementById("genderSetupModal");
+  const genderChoiceBtns = Array.from(document.querySelectorAll(".gender-setup-choice"));
+  const saveGenderSetupBtn = document.getElementById("saveGenderSetupBtn");
+  let pendingSelectedGender = "";
+
+  function openGenderSetupModal() {
+    if (!genderSetupModal) return;
+    pendingSelectedGender = "";
+    genderChoiceBtns.forEach((btn) => btn.classList.remove("is-selected"));
+    if (saveGenderSetupBtn) {
+      saveGenderSetupBtn.disabled = true;
+      saveGenderSetupBtn.textContent = "Continue";
+    }
+    genderSetupModal.classList.add("is-visible");
+    genderSetupModal.setAttribute("aria-hidden", "false");
+  }
+
+  function closeGenderSetupModal() {
+    if (!genderSetupModal) return;
+    genderSetupModal.classList.remove("is-visible");
+    genderSetupModal.setAttribute("aria-hidden", "true");
+  }
+
+  genderChoiceBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      pendingSelectedGender = btn.dataset.gender || "";
+      genderChoiceBtns.forEach((b) =>
+        b.classList.toggle("is-selected", b === btn)
+      );
+      if (saveGenderSetupBtn) saveGenderSetupBtn.disabled = !pendingSelectedGender;
+    });
+  });
+
+  if (saveGenderSetupBtn) {
+    saveGenderSetupBtn.addEventListener("click", async () => {
+      const currentUser = auth.currentUser;
+      if (!currentUser || !pendingSelectedGender) return;
+
+      saveGenderSetupBtn.disabled = true;
+      saveGenderSetupBtn.textContent = "Saving...";
+
+      try {
+        const userQuery = query(
+          collection(db, "users"),
+          where("uid", "==", currentUser.uid)
+        );
+        const snapshot = await getDocs(userQuery);
+        if (!snapshot.empty) {
+          await updateDoc(snapshot.docs[0].ref, { gender: pendingSelectedGender });
+        }
+
+        const updatedProfile = {
+          ...activeUserProfile,
+          gender: pendingSelectedGender,
+        };
+        localStorage.setItem("tfUserProfile", JSON.stringify(updatedProfile));
+        localStorage.setItem("tfLastUserProfile", JSON.stringify(updatedProfile));
+        applyUserProfileUI(updatedProfile);
+        closeGenderSetupModal();
+        showToast("Voice gender saved.");
+        if (
+          updatedProfile.voiceCloneEligible &&
+          !updatedProfile.sarvamVoiceId &&
+          !sessionStorage.getItem("tfVoiceClonePromptDismissed")
+        ) {
+          setTimeout(() => openVoiceCloneModal(), 250);
+        }
+      } catch (err) {
+        console.error("Save gender error:", err);
+        saveGenderSetupBtn.disabled = false;
+        saveGenderSetupBtn.textContent = "Continue";
+        showToast("Unable to save gender right now. Please try again.");
+      }
+    });
+  }
+
+  // 7-Second Voice Clone Setup Modal & Profile Menu Controls
+  const openVoiceCloneMenuBtn = document.getElementById("openVoiceCloneMenuBtn");
+  const voiceCloneStatusBadge = document.getElementById("voiceCloneStatusBadge");
+  const voiceCloneModal = document.getElementById("voiceCloneModal");
+  const closeVoiceCloneModalBtn = document.getElementById("closeVoiceCloneModalBtn");
+  const vcLangSelect = document.getElementById("vcLangSelect");
+  const vcSampleScript = document.getElementById("vcSampleScript");
+  const vcProgressFill = document.getElementById("vcProgressFill");
+  const vcTimerText = document.getElementById("vcTimerText");
+  const vcStateText = document.getElementById("vcStateText");
+  const vcPreviewAudio = document.getElementById("vcPreviewAudio");
+  const vcConsentCheckbox = document.getElementById("vcConsentCheckbox");
+  const vcErrorText = document.getElementById("vcErrorText");
+  const vcRecordBtn = document.getElementById("vcRecordBtn");
+  const vcSaveBtn = document.getElementById("vcSaveBtn");
+  const vcSkipBtn = document.getElementById("vcSkipBtn");
+  const vcDangerZone = document.getElementById("vcDangerZone");
+  const vcActiveCloneName = document.getElementById("vcActiveCloneName");
+  const vcOpenDeleteBtn = document.getElementById("vcOpenDeleteBtn");
+  const deleteVoiceCloneModal = document.getElementById("deleteVoiceCloneModal");
+  const closeDeleteVoiceCloneBtn = document.getElementById("closeDeleteVoiceCloneBtn");
+  const vcDeleteTargetName = document.getElementById("vcDeleteTargetName");
+  const vcDeleteConfirmInput = document.getElementById("vcDeleteConfirmInput");
+  const vcDeleteErrorText = document.getElementById("vcDeleteErrorText");
+  const vcCancelDeleteBtn = document.getElementById("vcCancelDeleteBtn");
+  const vcConfirmDeleteBtn = document.getElementById("vcConfirmDeleteBtn");
+
+  const VC_SCRIPTS = {
+    "en-IN":
+      '"Hello everyone, welcome to my TF Studio room. I am recording this short voice sample for clear live call translation."',
+    "ta-IN":
+      '"வணக்கம், என் டிஎஃப் ஸ்டுடியோ அழைப்பிற்கு வரவேற்கிறேன். என் குரலில் மொழிபெயர்ப்பு தெளிவாக ஒலிக்க இதை பதிவு செய்கிறேன்."',
+    "hi-IN":
+      '"नमस्ते, मेरे टीएफ स्टूडियो कॉल में आपका स्वागत है। मेरी आवाज़ में अनुवाद स्पष्ट सुनाई दे, इसलिए यह सैंपल रिकॉर्ड कर रहा हूँ।"',
+    "ml-IN":
+      '"നമസ്കാരം, എന്റെ ടിഎഫ് സ്റ്റുഡിയോ കോളിലേക്ക് സ്വാഗതം. എന്റെ ശബ്ദത്തിൽ വിവർത്തനം വ്യക്തമായി കേൾക്കാൻ ഇത് റെക്കോർഡ് ചെയ്യുന്നു."',
+  };
+
+  const VC_DISPLAY_MS = 7000;
+  // +600ms buffer after first audio chunk guarantees >= 5s of active speech after silence trimming
+  const VC_RECORD_MS = 7600;
+  let vcRecorder = null;
+  let vcStream = null;
+  let vcChunks = [];
+  let vcRecordedBlob = null;
+  let vcPreviewUrl = "";
+  let vcTickTimer = null;
+  let vcAutoStopTimer = null;
+  let vcRecordStartedAt = 0;
+
+  function setVcError(msg = "") {
+    if (vcErrorText) vcErrorText.textContent = msg;
+  }
+
+  function stopVcMediaTracks() {
+    clearInterval(vcTickTimer);
+    clearTimeout(vcAutoStopTimer);
+    vcTickTimer = null;
+    vcAutoStopTimer = null;
+    if (vcRecorder && vcRecorder.state !== "inactive") {
+      try {
+        vcRecorder.stop();
+      } catch {
+        // Ignore stop error
+      }
+    }
+    vcRecorder = null;
+    if (vcStream) {
+      vcStream.getTracks().forEach((track) => track.stop());
+      vcStream = null;
+    }
+  }
+
+  function resetVcRecorderUI() {
+    stopVcMediaTracks();
+    vcRecordedBlob = null;
+    if (vcPreviewUrl) {
+      URL.revokeObjectURL(vcPreviewUrl);
+      vcPreviewUrl = "";
+    }
+    if (vcPreviewAudio) {
+      vcPreviewAudio.src = "";
+      vcPreviewAudio.classList.add("is-hidden");
+    }
+    if (vcProgressFill) vcProgressFill.style.width = "0%";
+    if (vcTimerText) vcTimerText.textContent = "0.0s / 7.0s";
+    if (vcStateText) {
+      vcStateText.textContent = activeUserProfile.sarvamVoiceId
+        ? "Voice clone active · Record again to update"
+        : "Ready to record";
+    }
+    if (vcRecordBtn) {
+      vcRecordBtn.disabled = false;
+      vcRecordBtn.classList.remove("is-recording");
+      vcRecordBtn.textContent = activeUserProfile.sarvamVoiceId
+        ? "Re-record 7s Voice"
+        : "Record 7s Voice";
+    }
+    if (vcSaveBtn) {
+      vcSaveBtn.disabled = true;
+      vcSaveBtn.textContent = "Save Voice Clone";
+    }
+    const hasActiveClone = Boolean(activeUserProfile.sarvamVoiceId);
+    const isEligible = Boolean(activeUserProfile.voiceCloneEligible);
+    if (vcLockedBanner) {
+      vcLockedBanner.classList.toggle("is-hidden", isEligible);
+    }
+    if (vcSetupControls) {
+      vcSetupControls.classList.toggle("is-hidden", !isEligible);
+    }
+    if (vcDangerZone) {
+      vcDangerZone.classList.toggle("is-hidden", !hasActiveClone);
+    }
+    if (vcSkipBtn) {
+      vcSkipBtn.classList.toggle("is-hidden", hasActiveClone || !isEligible);
+    }
+    if (vcActiveCloneName) {
+      const cloneOwnerName =
+        activeUserProfile.username || activeUserProfile.email || "TF User";
+      vcActiveCloneName.textContent = `${cloneOwnerName} · Ready for calls`;
+    }
+    setVcError("");
+  }
+
+  function openVoiceCloneModal() {
+    if (!voiceCloneModal) return;
+    if (vcLangSelect && activeUserProfile.voiceCloneLang) {
+      vcLangSelect.value = activeUserProfile.voiceCloneLang;
+    }
+    if (vcSampleScript && vcLangSelect) {
+      vcSampleScript.textContent = VC_SCRIPTS[vcLangSelect.value] || VC_SCRIPTS["en-IN"];
+    }
+    resetVcRecorderUI();
+    voiceCloneModal.classList.add("is-visible");
+    voiceCloneModal.setAttribute("aria-hidden", "false");
+  }
+
+  function closeVoiceCloneModal(markDismissed = false) {
+    stopVcMediaTracks();
+    if (markDismissed) {
+      sessionStorage.setItem("tfVoiceClonePromptDismissed", "1");
+    }
+    if (!voiceCloneModal) return;
+    voiceCloneModal.classList.remove("is-visible");
+    voiceCloneModal.setAttribute("aria-hidden", "true");
+  }
+
+  if (vcLangSelect) {
+    vcLangSelect.addEventListener("change", () => {
+      if (vcSampleScript) {
+        vcSampleScript.textContent = VC_SCRIPTS[vcLangSelect.value] || VC_SCRIPTS["en-IN"];
+      }
+    });
+  }
+
+  if (openVoiceCloneMenuBtn) {
+    openVoiceCloneMenuBtn.addEventListener("click", () => {
+      setDropdownOpen(false);
+      openVoiceCloneModal();
+    });
+  }
+
+  if (closeVoiceCloneModalBtn) {
+    closeVoiceCloneModalBtn.addEventListener("click", () => closeVoiceCloneModal(true));
+  }
+
+  if (vcSkipBtn) {
+    vcSkipBtn.addEventListener("click", () => closeVoiceCloneModal(true));
+  }
+
+  if (vcRecordBtn) {
+    vcRecordBtn.addEventListener("click", async () => {
+      if (vcRecorder && vcRecorder.state === "recording") {
+        stopVcMediaTracks();
+        return;
+      }
+
+      setVcError("");
+      vcRecordedBlob = null;
+      if (vcSaveBtn) vcSaveBtn.disabled = true;
+      if (vcPreviewAudio) vcPreviewAudio.classList.add("is-hidden");
+
+      try {
+        vcStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      } catch {
+        setVcError("Microphone permission is required to record your 5-second voice sample.");
+        return;
+      }
+
+      const preferredMime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(
+        (m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m)
+      );
+
+      vcChunks = [];
+      vcRecorder = preferredMime
+        ? new MediaRecorder(vcStream, { mimeType: preferredMime })
+        : new MediaRecorder(vcStream);
+
+      let captureTimerStarted = false;
+      let startFallbackTimer = null;
+
+      const beginCaptureCountdown = () => {
+        if (captureTimerStarted) return;
+        captureTimerStarted = true;
+        clearTimeout(startFallbackTimer);
+        vcRecordStartedAt = Date.now();
+        if (vcStateText) vcStateText.textContent = "Speak continuously now...";
+
+        vcTickTimer = setInterval(() => {
+          const rawElapsed = Date.now() - vcRecordStartedAt;
+          const displayElapsed = Math.min(VC_DISPLAY_MS, rawElapsed);
+          const pct = Math.min(100, (displayElapsed / VC_DISPLAY_MS) * 100);
+          if (vcProgressFill) vcProgressFill.style.width = `${pct.toFixed(1)}%`;
+          if (vcTimerText) vcTimerText.textContent = `${(displayElapsed / 1000).toFixed(1)}s / 7.0s`;
+        }, 100);
+
+        vcAutoStopTimer = setTimeout(() => {
+          if (vcRecorder && vcRecorder.state === "recording") {
+            try {
+              vcRecorder.requestData?.();
+            } catch {
+              // Ignore requestData unsupported errors
+            }
+            vcRecorder.stop();
+          }
+        }, VC_RECORD_MS);
+      };
+
+      vcRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          vcChunks.push(ev.data);
+          beginCaptureCountdown();
+        }
+      };
+
+      vcRecorder.onstop = () => {
+        clearTimeout(startFallbackTimer);
+        const elapsedMs = vcRecordStartedAt ? Date.now() - vcRecordStartedAt : 0;
+        const mime = (preferredMime || "audio/webm").split(";")[0];
+        const blob = new Blob(vcChunks, { type: mime });
+        vcChunks = [];
+        stopVcMediaTracks();
+
+        if (vcRecordBtn) {
+          vcRecordBtn.classList.remove("is-recording");
+          vcRecordBtn.textContent = "Record Again";
+        }
+
+        if (elapsedMs < 5500 || blob.size < 2000) {
+          if (vcStateText) vcStateText.textContent = "Recording too short";
+          setVcError("Please speak continuously for the full 7 seconds (minimum 5 seconds of speech required).");
+          return;
+        }
+
+        vcRecordedBlob = blob;
+        if (vcPreviewUrl) URL.revokeObjectURL(vcPreviewUrl);
+        vcPreviewUrl = URL.createObjectURL(blob);
+        if (vcPreviewAudio) {
+          vcPreviewAudio.src = vcPreviewUrl;
+          vcPreviewAudio.classList.remove("is-hidden");
+        }
+        if (vcProgressFill) vcProgressFill.style.width = "100%";
+        if (vcTimerText) vcTimerText.textContent = "7.0s / 7.0s";
+        if (vcStateText) vcStateText.textContent = "Sample ready · Preview & Save";
+        if (vcSaveBtn) vcSaveBtn.disabled = false;
+      };
+
+      vcRecordStartedAt = 0;
+      vcRecorder.start(250);
+      vcRecordBtn.classList.add("is-recording");
+      vcRecordBtn.textContent = "Recording (7s)...";
+      if (vcStateText) vcStateText.textContent = "Starting microphone...";
+      startFallbackTimer = setTimeout(beginCaptureCountdown, 500);
+    });
+  }
+
+  if (vcSaveBtn) {
+    vcSaveBtn.addEventListener("click", async () => {
+      const currentUser = auth.currentUser;
+      if (!currentUser || !vcRecordedBlob) return;
+      if (!activeUserProfile.voiceCloneEligible) {
+        setVcError("Your email is not eligible for Premium Voice Cloning.");
+        return;
+      }
+      if (vcConsentCheckbox && !vcConsentCheckbox.checked) {
+        setVcError("Please confirm voice cloning consent before saving.");
+        return;
+      }
+
+      setVcError("");
+      vcSaveBtn.disabled = true;
+      vcSaveBtn.textContent = "Creating clone...";
+      if (vcRecordBtn) vcRecordBtn.disabled = true;
+      if (vcStateText) vcStateText.textContent = "Uploading 5s sample to Sarvam AI...";
+
+      try {
+        await window.ensureTFRuntimeConfig?.();
+        const selectedLang = vcLangSelect ? vcLangSelect.value : "en-IN";
+        const cloneResult = await window.TFAITranslator.createSarvamVoiceClone(
+          vcRecordedBlob,
+          {
+            name: `${activeUserProfile.username || "TF User"} ${currentUser.uid.slice(0, 6)}`,
+            language: selectedLang,
+            gender: activeUserProfile.gender || "",
+            previousVoiceId: activeUserProfile.sarvamVoiceId || "",
+          }
+        );
+
+        const userQuery = query(
+          collection(db, "users"),
+          where("uid", "==", currentUser.uid)
+        );
+        const snapshot = await getDocs(userQuery);
+        if (!snapshot.empty) {
+          await updateDoc(snapshot.docs[0].ref, {
+            sarvamVoiceId: cloneResult.voiceId,
+            voiceCloneLang: selectedLang,
+            voiceCloneUpdatedAt: Date.now(),
+          });
+        }
+
+        const updatedProfile = {
+          ...activeUserProfile,
+          sarvamVoiceId: cloneResult.voiceId,
+          voiceCloneLang: selectedLang,
+        };
+        localStorage.setItem("tfUserProfile", JSON.stringify(updatedProfile));
+        localStorage.setItem("tfLastUserProfile", JSON.stringify(updatedProfile));
+        applyUserProfileUI(updatedProfile);
+        closeVoiceCloneModal(true);
+        showToast("Your AI Voice Clone is ready for calls!");
+      } catch (err) {
+        console.error("Sarvam Voice Clone error:", err);
+        setVcError(err?.message || "Unable to create voice clone. Please try again in a quiet room.");
+        vcSaveBtn.disabled = false;
+        vcSaveBtn.textContent = "Save Voice Clone";
+        if (vcRecordBtn) vcRecordBtn.disabled = false;
+        if (vcStateText) vcStateText.textContent = "Please try again";
+      }
+    });
+  }
+
+  function getExpectedCloneUserName() {
+    return String(
+      activeUserProfile.username || activeUserProfile.email || "TF User"
+    ).trim();
+  }
+
+  function setVcDeleteError(msg = "") {
+    if (vcDeleteErrorText) vcDeleteErrorText.textContent = msg;
+  }
+
+  function syncDeleteConfirmButton() {
+    if (!vcConfirmDeleteBtn || !vcDeleteConfirmInput) return;
+    const expected = getExpectedCloneUserName();
+    const typed = vcDeleteConfirmInput.value.trim();
+    const isMatched = Boolean(expected) && typed === expected;
+    vcConfirmDeleteBtn.disabled = !isMatched;
+    if (isMatched) setVcDeleteError("");
+  }
+
+  function openDeleteVoiceCloneModal() {
+    if (!deleteVoiceCloneModal || !activeUserProfile.sarvamVoiceId) return;
+    stopVcMediaTracks();
+    const expected = getExpectedCloneUserName();
+    if (vcDeleteTargetName) vcDeleteTargetName.textContent = expected;
+    if (vcDeleteConfirmInput) {
+      vcDeleteConfirmInput.value = "";
+      vcDeleteConfirmInput.placeholder = `Type "${expected}"`;
+    }
+    setVcDeleteError("");
+    if (vcConfirmDeleteBtn) {
+      vcConfirmDeleteBtn.disabled = true;
+      vcConfirmDeleteBtn.textContent = "Delete Voice Clone";
+    }
+    if (vcCancelDeleteBtn) vcCancelDeleteBtn.disabled = false;
+    deleteVoiceCloneModal.classList.add("is-visible");
+    deleteVoiceCloneModal.setAttribute("aria-hidden", "false");
+    setTimeout(() => vcDeleteConfirmInput?.focus(), 60);
+  }
+
+  function closeDeleteVoiceCloneModal() {
+    if (!deleteVoiceCloneModal) return;
+    deleteVoiceCloneModal.classList.remove("is-visible");
+    deleteVoiceCloneModal.setAttribute("aria-hidden", "true");
+    if (vcDeleteConfirmInput) vcDeleteConfirmInput.value = "";
+    setVcDeleteError("");
+  }
+
+  if (vcOpenDeleteBtn) {
+    vcOpenDeleteBtn.addEventListener("click", openDeleteVoiceCloneModal);
+  }
+
+  if (closeDeleteVoiceCloneBtn) {
+    closeDeleteVoiceCloneBtn.addEventListener("click", closeDeleteVoiceCloneModal);
+  }
+
+  if (vcCancelDeleteBtn) {
+    vcCancelDeleteBtn.addEventListener("click", closeDeleteVoiceCloneModal);
+  }
+
+  if (vcDeleteConfirmInput) {
+    vcDeleteConfirmInput.addEventListener("input", syncDeleteConfirmButton);
+    vcDeleteConfirmInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (vcConfirmDeleteBtn && !vcConfirmDeleteBtn.disabled) {
+          vcConfirmDeleteBtn.click();
+        } else {
+          setVcDeleteError(
+            `Please type "${getExpectedCloneUserName()}" exactly to delete.`
+          );
+        }
+      }
+    });
+  }
+
+  if (vcConfirmDeleteBtn) {
+    vcConfirmDeleteBtn.addEventListener("click", async () => {
+      const currentUser = auth.currentUser;
+      const targetVoiceId = String(activeUserProfile.sarvamVoiceId || "").trim();
+      const expected = getExpectedCloneUserName();
+      const typed = vcDeleteConfirmInput ? vcDeleteConfirmInput.value.trim() : "";
+
+      if (!currentUser || !targetVoiceId) {
+        closeDeleteVoiceCloneModal();
+        return;
+      }
+
+      if (typed !== expected) {
+        setVcDeleteError(`Name does not match. Enter "${expected}" to confirm.`);
+        syncDeleteConfirmButton();
+        return;
+      }
+
+      setVcDeleteError("");
+      vcConfirmDeleteBtn.disabled = true;
+      vcConfirmDeleteBtn.textContent = "Deleting...";
+      if (vcCancelDeleteBtn) vcCancelDeleteBtn.disabled = true;
+
+      try {
+        await window.ensureTFRuntimeConfig?.();
+        const deletedFromSarvam =
+          await window.TFAITranslator?.deleteSarvamVoiceClone?.(targetVoiceId);
+
+        if (!deletedFromSarvam) {
+          throw new Error(
+            "Unable to delete voice from Sarvam right now. Please check your connection and try again."
+          );
+        }
+
+        const userQuery = query(
+          collection(db, "users"),
+          where("uid", "==", currentUser.uid)
+        );
+        const snapshot = await getDocs(userQuery);
+        if (!snapshot.empty) {
+          await updateDoc(snapshot.docs[0].ref, {
+            sarvamVoiceId: "",
+            voiceCloneUpdatedAt: null,
+          });
+        }
+
+        const updatedProfile = {
+          ...activeUserProfile,
+          sarvamVoiceId: "",
+        };
+        localStorage.setItem("tfUserProfile", JSON.stringify(updatedProfile));
+        localStorage.setItem("tfLastUserProfile", JSON.stringify(updatedProfile));
+        applyUserProfileUI(updatedProfile);
+        resetVcRecorderUI();
+        closeDeleteVoiceCloneModal();
+        closeVoiceCloneModal(true);
+        showToast("Your voice clone has been permanently deleted.");
+      } catch (err) {
+        console.error("Delete Sarvam Voice Clone error:", err);
+        setVcDeleteError(
+          err?.message || "Failed to delete voice clone. Please try again."
+        );
+        vcConfirmDeleteBtn.textContent = "Delete Voice Clone";
+        if (vcCancelDeleteBtn) vcCancelDeleteBtn.disabled = false;
+        syncDeleteConfirmButton();
+      }
+    });
+  }
 
   function applyUserProfileUI(profile) {
     activeUserProfile = { ...activeUserProfile, ...profile };
@@ -1285,6 +1876,25 @@ function initHomePage() {
 
     if (syncGooglePhotoBtn) {
       syncGooglePhotoBtn.classList.toggle("is-hidden", Boolean(photoURL));
+    }
+
+    const isAdminUser = Boolean(activeUserProfile.isAdmin);
+
+    if (switchToAdminLink) {
+      switchToAdminLink.classList.toggle("is-hidden", !isAdminUser);
+    }
+
+    if (voiceCloneStatusBadge) {
+      const hasClone = Boolean(activeUserProfile.sarvamVoiceId);
+      const isEligible = Boolean(activeUserProfile.voiceCloneEligible);
+      voiceCloneStatusBadge.textContent = hasClone
+        ? "Ready"
+        : isEligible
+          ? "Set up"
+          : "Premium";
+      voiceCloneStatusBadge.classList.toggle("is-ready", hasClone);
+      voiceCloneStatusBadge.classList.toggle("is-pending", !hasClone && isEligible);
+      voiceCloneStatusBadge.classList.toggle("is-locked", !hasClone && !isEligible);
     }
   }
 
@@ -1461,6 +2071,9 @@ function initHomePage() {
       username: user.displayName || (user.email ? user.email.split("@")[0] : "TF User"),
       email: user.email || "",
       photoURL: authPhotoURL,
+      gender: "",
+      sarvamVoiceId: "",
+      voiceCloneLang: "en-IN",
     };
 
     try {
@@ -1470,6 +2083,9 @@ function initHomePage() {
         const userDocRef = snapshot.docs[0].ref;
         const data = snapshot.docs[0].data();
         const resolvedPhoto = authPhotoURL || data.photoURL || "";
+        const storedGender = String(data.gender || "").trim().toLowerCase();
+        const resolvedGender =
+          storedGender === "male" || storedGender === "female" ? storedGender : "";
 
         if (authPhotoURL && data.photoURL !== authPhotoURL) {
           await updateDoc(userDocRef, { photoURL: authPhotoURL });
@@ -1479,15 +2095,83 @@ function initHomePage() {
           username: data.username || data.fullName || profile.username,
           email: data.email || profile.email,
           photoURL: resolvedPhoto,
+          gender: resolvedGender,
+          sarvamVoiceId: String(data.sarvamVoiceId || "").trim(),
+          voiceCloneLang: String(data.voiceCloneLang || "en-IN").trim(),
         };
       }
     } catch (error) {
       console.error("Profile fetch error:", error);
     }
 
+    const userEmailLower = String(user.email || profile.email || "").trim().toLowerCase();
+    let isAdminEmail = false;
+    if (userEmailLower) {
+      try {
+        const adminSnap = await getDoc(doc(db, "admin", userEmailLower));
+        const rawActive = adminSnap.exists() ? adminSnap.data()?.active : false;
+        isAdminEmail =
+          adminSnap.exists() &&
+          rawActive !== false &&
+          String(rawActive ?? "true").trim().toLowerCase() !== "false";
+      } catch (err) {
+        console.warn("[TF Home] Admin check skipped:", err?.code || err?.message);
+        isAdminEmail = false;
+      }
+    }
+    profile.isAdmin = isAdminEmail;
+    profile.voiceCloneEligible = isAdminEmail;
+
     localStorage.setItem("tfUserProfile", JSON.stringify(profile));
     localStorage.setItem("tfLastUserProfile", JSON.stringify(profile));
     applyUserProfileUI(profile);
+
+    if (!invitedRoomId && !profile.gender) {
+      openGenderSetupModal();
+    }
+
+    // Real-time eligibility check against Admin-controlled allowlist
+    if (unsubVoiceCloneAccess) unsubVoiceCloneAccess();
+    let initialEligibilityChecked = false;
+    unsubVoiceCloneAccess = onSnapshot(
+      doc(db, "appConfig", "voiceCloneAccess"),
+      (accessSnap) => {
+        const rawList = accessSnap.exists() ? accessSnap.data()?.allowedEmails : [];
+        const allowedSet = new Set(
+          Array.isArray(rawList)
+            ? rawList.map((e) => String(e || "").trim().toLowerCase())
+            : []
+        );
+        const eligibleNow = isAdminEmail || allowedSet.has(userEmailLower);
+        const syncedProfile = {
+          ...activeUserProfile,
+          voiceCloneEligible: eligibleNow,
+        };
+        localStorage.setItem("tfUserProfile", JSON.stringify(syncedProfile));
+        localStorage.setItem("tfLastUserProfile", JSON.stringify(syncedProfile));
+        applyUserProfileUI(syncedProfile);
+
+        if (voiceCloneModal?.classList.contains("is-visible")) {
+          resetVcRecorderUI();
+        }
+
+        if (!initialEligibilityChecked) {
+          initialEligibilityChecked = true;
+          if (
+            !invitedRoomId &&
+            syncedProfile.gender &&
+            eligibleNow &&
+            !syncedProfile.sarvamVoiceId &&
+            !sessionStorage.getItem("tfVoiceClonePromptDismissed")
+          ) {
+            openVoiceCloneModal();
+          }
+        }
+      },
+      () => {
+        // Keep safe default (admin only) if document not yet created
+      }
+    );
     restoreSavedHostReminders(user.uid);
 
     if (invitedRoomId && !window.__tfInvitePrompted) {

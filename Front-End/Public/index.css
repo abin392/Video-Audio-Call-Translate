@@ -1375,3 +1375,53 @@ body {
     font-size: 20px;
   }
 }
+/* Sign-Up Gender Selector (Scoped, non-destructive) */
+.gender-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.gender-option {
+  position: relative;
+  display: block;
+  cursor: pointer;
+}
+
+.gender-option input[type="radio"] {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.gender-pill {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  color: #a1a8b8;
+  font-size: 0.92rem;
+  font-weight: 500;
+  transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.gender-option:hover .gender-pill {
+  border-color: rgba(21, 195, 138, 0.45);
+  color: #f2f4f8;
+}
+
+.gender-option input[type="radio"]:checked + .gender-pill {
+  border-color: #15c38a;
+  background: rgba(21, 195, 138, 0.14);
+  color: #15c38a;
+  font-weight: 600;
+  box-shadow: 0 0 0 1px rgba(21, 195, 138, 0.25);
+}
+
+.gender-option input[type="radio"]:focus-visible + .gender-pill {
+  outline: 2px solid #15c38a;
+  outline-offset: 2px;
+}

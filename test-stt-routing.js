@@ -3,6 +3,25 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 
+const DEFAULT_VOICE_PROXY_URL =
+  "https://tf-sarvam-voice-proxy.stackcrafttechnology.workers.dev";
+
+function getCliArg(prefix) {
+  const match = process.argv.find((arg) => arg.startsWith(prefix));
+  return match ? match.slice(prefix.length).trim() : "";
+}
+
+const VOICE_PROXY_URL = (
+  getCliArg("--proxy=") ||
+  process.env.SARVAM_VOICE_PROXY_URL ||
+  DEFAULT_VOICE_PROXY_URL
+).replace(/\/$/, "");
+
+const LIVE_SARVAM_KEY =
+  getCliArg("--sarvam-key=") || process.env.SARVAM_API_KEY || "";
+
+const SKIP_LIVE = process.argv.includes("--offline");
+
 function createFakeAudioBlob(size = 2048) {
   return new Blob([new Uint8Array(size).fill(7)], { type: "audio/webm" });
 }
@@ -18,9 +37,12 @@ function loadTranslatorWithMockFetch(mockFetch, configOverrides = {}) {
     TF_AI_CONFIG: {
       sarvamApiKey: "test-sarvam-key",
       sarvamModel: "saaras:v4",
+      sarvamTtsModel: "bulbul:v3",
+      sarvamVoiceProxyUrl: "",
       geminiApiKey: "AQ.test-gemini-flash-key",
       geminiSttModel: "gemini-3.5-flash-lite",
       geminiFallbackSttModel: "gemini-3.8-flash",
+      geminiTtsModel: "gemini-3.8-flash-lite-tts",
       groqApiKey: "gsk_test_groq_key",
       groqApiKeys: ["gsk_test_groq_key"],
       hfApiToken: "hf_test_token",
@@ -38,7 +60,11 @@ function loadTranslatorWithMockFetch(mockFetch, configOverrides = {}) {
     FormData,
     Blob,
     Uint8Array,
+    ArrayBuffer,
+    DataView,
+    URL,
     btoa: (str) => Buffer.from(str, "binary").toString("base64"),
+    atob: (str) => Buffer.from(str, "base64").toString("binary"),
     CustomEvent: class CustomEvent {
       constructor(type, opts) {
         this.type = type;
@@ -74,13 +100,27 @@ function geminiTextResp(text) {
   });
 }
 
+function extractVoiceList(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.data?.voices)) return payload.data.voices;
+  if (Array.isArray(payload?.voices)) return payload.voices;
+  if (Array.isArray(payload?.data)) return payload.data;
+  if (Array.isArray(payload?.items)) return payload.items;
+  return [];
+}
+
 async function runTests() {
   const results = [];
+  let liveVoiceSummary = null;
 
   async function test(id, name, fn) {
     try {
-      await fn();
-      results.push({ id, name, status: "PASS" });
+      const outcome = await fn();
+      if (outcome && outcome.skipped) {
+        results.push({ id, name, status: "SKIP", note: outcome.reason || "" });
+      } else {
+        results.push({ id, name, status: "PASS" });
+      }
     } catch (err) {
       results.push({ id, name, status: "FAIL", error: err.message });
     }
@@ -135,7 +175,11 @@ async function runTests() {
           prompt: parsed?.contents?.[0]?.parts?.[0]?.text || "",
           hasAudio: Boolean(parsed?.contents?.[0]?.parts?.[1]?.inline_data?.data),
         });
-        if (url.includes("generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")) {
+        if (
+          url.includes(
+            "generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+          )
+        ) {
           return geminiTextResp(`flash-${lang}-ok`);
         }
         throw new Error(`Unexpected provider call: ${url}`);
@@ -224,7 +268,6 @@ async function runTests() {
     );
     assert.strictEqual(out.provider, "whisper");
     assert.strictEqual(out.text, "whisper-final-fallback");
-    // 1 Sarvam + 2 Google Flash models + 1 Groq Whisper
     assert.strictEqual(calledUrls.length, 4);
     assert.ok(win.TFSttDebug.getStatus().google.coolingDownSec > 0);
   });
@@ -249,7 +292,6 @@ async function runTests() {
     );
     assert.strictEqual(out.provider, "whisper");
     assert.strictEqual(out.text, "こんにちは");
-    // 2 Google Flash models + 1 Groq Whisper
     assert.strictEqual(calledUrls.length, 3);
   });
 
@@ -326,7 +368,9 @@ async function runTests() {
   await test("TC-13", "Translation uses OPUS-MT (en->ta), Groq (ta->ja), and Flash backup on Groq 429", async () => {
     let groqFailMode = false;
     const win = loadTranslatorWithMockFetch(async (url) => {
-      if (url.includes("router.huggingface.co/hf-inference/models/Helsinki-NLP/opus-mt-en-dra")) {
+      if (
+        url.includes("router.huggingface.co/hf-inference/models/Helsinki-NLP/opus-mt-en-dra")
+      ) {
         return jsonResp(200, [{ translation_text: "வணக்கம்" }]);
       }
       if (url.includes("api.groq.com/openai/v1/chat/completions")) {
@@ -335,7 +379,11 @@ async function runTests() {
           choices: [{ message: { content: "こんにちは" } }],
         });
       }
-      if (url.includes("generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")) {
+      if (
+        url.includes(
+          "generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+        )
+      ) {
         return geminiTextResp("नमस्ते");
       }
       throw new Error(`Unexpected translation URL: ${url}`);
@@ -352,11 +400,222 @@ async function runTests() {
     assert.strictEqual(hiOut, "नमस्ते");
   });
 
-  console.table(results);
-  const failed = results.filter((r) => r.status === "FAIL");
-  if (failed.length > 0) {
+  // TC-14: Voice Clone create & re-record cleanup route through sarvamVoiceProxyUrl
+  await test("TC-14", "Voice Clone create & old-slot delete route through sarvamVoiceProxyUrl", async () => {
+    const calls = [];
+    const win = loadTranslatorWithMockFetch(
+      async (url, opts) => {
+        calls.push({
+          url,
+          method: opts.method || "GET",
+          apiKey: opts.headers?.["api-subscription-key"],
+          voiceName: opts.body?.get?.("name") || "",
+          lang: opts.body?.get?.("language") || "",
+        });
+        if (url === `${VOICE_PROXY_URL}/voices/create` && opts.method === "POST") {
+          return jsonResp(200, {
+            data: { voice_id: "svc-new-user-123", reference_text: "ok" },
+          });
+        }
+        if (
+          url === `${VOICE_PROXY_URL}/voices/delete/svc-old-user-001` &&
+          opts.method === "DELETE"
+        ) {
+          return jsonResp(200, { deleted: true });
+        }
+        throw new Error(`Unexpected voice clone URL: ${opts.method} ${url}`);
+      },
+      { sarvamVoiceProxyUrl: VOICE_PROXY_URL }
+    );
+
+    const created = await win.TFAITranslator.createSarvamVoiceClone(
+      createFakeAudioBlob(4096),
+      {
+        name: "Abin Raj u12345",
+        language: "ta-IN",
+        gender: "male",
+        previousVoiceId: "svc-old-user-001",
+      }
+    );
+
+    // Allow background previous-voice delete promise to fire
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.strictEqual(created.voiceId, "svc-new-user-123");
+    assert.strictEqual(created.language, "ta-IN");
+    assert.strictEqual(calls.length, 2);
+    assert.strictEqual(calls[0].url, `${VOICE_PROXY_URL}/voices/create`);
+    assert.strictEqual(calls[0].voiceName, "Abin Raj u12345");
+    assert.strictEqual(calls[0].apiKey, "test-sarvam-key");
+    assert.strictEqual(calls[1].method, "DELETE");
+    assert.strictEqual(calls[1].url, `${VOICE_PROXY_URL}/voices/delete/svc-old-user-001`);
+  });
+
+  // TC-15: Setting sarvamVoiceProxyUrl does not alter standard STT routing
+  await test("TC-15", "sarvamVoiceProxyUrl isolates Voice Clone without affecting STT routing", async () => {
+    const calledUrls = [];
+    const win = loadTranslatorWithMockFetch(
+      async (url) => {
+        calledUrls.push(url);
+        if (url.includes("api.sarvam.ai/speech-to-text")) {
+          return jsonResp(200, { transcript: "stt-unchanged-ok" });
+        }
+        throw new Error(`STT should stay on api.sarvam.ai, got: ${url}`);
+      },
+      { sarvamVoiceProxyUrl: VOICE_PROXY_URL }
+    );
+
+    const stt = await win.TFAITranslator.transcribeSpeechWithRouting(
+      createFakeAudioBlob(),
+      "ta"
+    );
+    assert.strictEqual(stt.provider, "sarvam");
+    assert.strictEqual(stt.text, "stt-unchanged-ok");
+    assert.strictEqual(calledUrls.length, 1);
+  });
+
+  // TC-16: Live Proxy Control Access — Allowed origins pass CORS preflight (204)
+  await test("TC-16", `Live Proxy CORS allows authorized origins (${VOICE_PROXY_URL})`, async () => {
+    if (SKIP_LIVE) return { skipped: true, reason: "--offline flag set" };
+
+    const allowedOrigins = [
+      "https://tf-studio-a8bb0.web.app",
+      "http://localhost:5500",
+    ];
+
+    for (const origin of allowedOrigins) {
+      const res = await fetch(`${VOICE_PROXY_URL}/voices/create`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "Content-Type, api-subscription-key",
+        },
+      });
+      assert.strictEqual(
+        res.status,
+        204,
+        `Expected 204 for allowed origin ${origin}, got ${res.status}`
+      );
+      assert.strictEqual(
+        res.headers.get("access-control-allow-origin"),
+        origin,
+        `CORS header mismatch for ${origin}`
+      );
+    }
+  });
+
+  // TC-17: Live Proxy Control Access — Unauthorized origins (403) & non-/voices routes (404) blocked
+  await test("TC-17", "Live Proxy blocks unauthorized origins (403) and disallowed routes (404)", async () => {
+    if (SKIP_LIVE) return { skipped: true, reason: "--offline flag set" };
+
+    const blockedOriginRes = await fetch(`${VOICE_PROXY_URL}/voices`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://unauthorized-site.example" },
+    });
+    assert.strictEqual(
+      blockedOriginRes.status,
+      403,
+      `Expected 403 for unauthorized origin, got ${blockedOriginRes.status}`
+    );
+
+    const blockedRouteRes = await fetch(`${VOICE_PROXY_URL}/speech-to-text`, {
+      method: "GET",
+      headers: { Origin: "https://tf-studio-a8bb0.web.app" },
+    });
+    assert.strictEqual(
+      blockedRouteRes.status,
+      404,
+      `Expected 404 for disallowed route /speech-to-text, got ${blockedRouteRes.status}`
+    );
+  });
+
+  // TC-18: Live Sarvam Voice Clone Inventory — Count + User Names via Proxy
+  await test("TC-18", "Live Proxy lists created voice clone count & user names", async () => {
+    if (SKIP_LIVE) return { skipped: true, reason: "--offline flag set" };
+
+    const headers = { Origin: "https://tf-studio-a8bb0.web.app" };
+    if (LIVE_SARVAM_KEY) {
+      headers["api-subscription-key"] = LIVE_SARVAM_KEY;
+    }
+
+    const res = await fetch(`${VOICE_PROXY_URL}/voices`, {
+      method: "GET",
+      headers,
+    });
+
+    if (res.status === 401 && !LIVE_SARVAM_KEY) {
+      return {
+        skipped: true,
+        reason:
+          "Pass --sarvam-key=YOUR_KEY (or set SARVAM_API_KEY in Worker Secrets) to list live cloned users",
+      };
+    }
+
+    assert.strictEqual(
+      res.ok,
+      true,
+      `Proxy GET /voices failed with HTTP ${res.status}`
+    );
+
+    const payload = await res.json();
+    const voices = extractVoiceList(payload);
+
+    liveVoiceSummary = {
+      count: voices.length,
+      voices: voices.map((v, index) => ({
+        "#": index + 1,
+        userName: v?.name || v?.voice_name || "Unnamed User",
+        voiceId: v?.voice_id || v?.id || "-",
+        language: v?.language || v?.language_code || "-",
+        gender: v?.gender || "-",
+        status: v?.status || v?.state || "ready",
+      })),
+    };
+  });
+
+  // Print 1-based table (#1 to #18) + explicit summary
+  const formattedTable = {};
+  results.forEach((r, idx) => {
+    formattedTable[`#${idx + 1}`] = {
+      id: r.id,
+      status: r.status,
+      name: r.name,
+      ...(r.note ? { note: r.note } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    };
+  });
+
+  console.table(formattedTable);
+
+  if (liveVoiceSummary) {
+    console.log(
+      `\nVoice Clones Created on Sarvam (${VOICE_PROXY_URL}): ${liveVoiceSummary.count} user(s)`
+    );
+    if (liveVoiceSummary.voices.length > 0) {
+      console.table(liveVoiceSummary.voices);
+    } else {
+      console.log("No cloned voices found in this Sarvam workspace yet.");
+    }
+  } else if (!SKIP_LIVE && !LIVE_SARVAM_KEY) {
+    console.log(
+      "\nTip: To print the live voice clone count & user names, run:\n  node test-stt-routing.js --sarvam-key=YOUR_SARVAM_API_KEY"
+    );
+  }
+
+  const passed = results.filter((r) => r.status === "PASS").length;
+  const skipped = results.filter((r) => r.status === "SKIP").length;
+  const failed = results.filter((r) => r.status === "FAIL").length;
+  console.log(
+    `\nTotal: ${results.length} | Passed: ${passed} | Skipped: ${skipped} | Failed: ${failed}`
+  );
+
+  if (failed > 0) {
     process.exitCode = 1;
   }
 }
 
-runTests();
+runTests().catch((err) => {
+  console.error("Test runner crashed:", err);
+  process.exitCode = 1;
+});

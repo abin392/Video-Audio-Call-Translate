@@ -5,9 +5,12 @@
     groqApiKeys: [],
     sarvamApiKey: "",
     sarvamModel: "saaras:v4",
+    sarvamTtsModel: "bulbul:v3",
+    sarvamVoiceProxyUrl: "",
     geminiApiKey: "",
     geminiSttModel: "gemini-3.5-flash-lite",
     geminiFallbackSttModel: "gemini-3.8-flash",
+    geminiTtsModel: "gemini-3.8-flash-lite-tts",
     proxyBaseUrl: "",
     whisperModel: "whisper-large-v3-turbo",
     whisperAccurateModel: "whisper-large-v3",
@@ -30,6 +33,52 @@
 
   const SARVAM_PRIMARY_LANGS = new Set(["ta", "hi", "ml"]);
   const GOOGLE_PRIMARY_LANGS = new Set(["en", "ja"]);
+
+  const VOICE_CATALOG = {
+    ta: {
+      sarvam: { male: "vijay", female: "kavitha" },
+      gemini: { male: "Charon", female: "Aoede" },
+      webSpeech: {
+        male: ["valluvar", "male", "man", "david", "ravi"],
+        female: ["pallavi", "female", "woman", "heera", "kalpana"],
+      },
+    },
+    ml: {
+      sarvam: { male: "gokul", female: "kavya" },
+      gemini: { male: "Orus", female: "Kore" },
+      webSpeech: {
+        male: ["midhun", "male", "man", "ravi"],
+        female: ["sobhana", "female", "woman", "heera"],
+      },
+    },
+    hi: {
+      sarvam: { male: "kabir", female: "priya" },
+      gemini: { male: "Puck", female: "Zephyr" },
+      webSpeech: {
+        male: ["madhur", "hemant", "male", "man"],
+        female: ["swara", "kalpana", "female", "woman"],
+      },
+    },
+    en: {
+      sarvam: { male: "vijay", female: "kavitha" },
+      gemini: { male: "Charon", female: "Aoede" },
+      webSpeech: {
+        male: ["david", "mark", "guy", "andrew", "ravi", "prabhat", "male", "man"],
+        female: ["zira", "aria", "jenny", "samantha", "neerja", "heera", "female", "woman"],
+      },
+    },
+    ja: {
+      gemini: { male: "Puck", female: "Kore" },
+      webSpeech: {
+        male: ["keita", "ichiro", "otoya", "male", "man"],
+        female: ["nanami", "haruka", "ayumi", "kyoko", "female", "woman"],
+      },
+    },
+  };
+
+  function normalizeGender(gender) {
+    return String(gender || "").trim().toLowerCase() === "female" ? "female" : "male";
+  }
 
   function normalizeLang(lang) {
     const code = String(lang || "en").toLowerCase();
@@ -916,14 +965,384 @@
   }
 
   // --------------------------------------------------------------------------
-  // 3. Shared AudioContext & 5-Language Web Speech API Playback
+  // 3. Male/Female Neural TTS (Sarvam Bulbul + Gemini Flash AQ.)
+  //    + Gender-Matched Web Speech API Fallback
   // --------------------------------------------------------------------------
   let sharedAudioCtx = null;
   let isSpeakingTTS = false;
   let speechQueue = [];
   let cachedVoices = [];
   let activeUtterance = null;
+  let activeAudioEl = null;
+  let activeAudioUrl = null;
   let ttsSafetyTimer = null;
+  const ttsProviderCooldowns = { sarvam: 0, gemini: 0 };
+
+  function isTtsCoolingDown(provider) {
+    return Date.now() < (ttsProviderCooldowns[provider] || 0);
+  }
+
+  function coolDownTts(provider, ms = 600000) {
+    ttsProviderCooldowns[provider] = Date.now() + ms;
+  }
+
+  function base64ToUint8Array(base64) {
+    const binary = atob(base64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  function wrapPcm16AsWavBlob(pcmBytes, sampleRate = 24000, numChannels = 1) {
+    const header = new ArrayBuffer(44);
+    const view = new DataView(header);
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i += 1) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+    const byteRate = sampleRate * numChannels * 2;
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + pcmBytes.byteLength, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, byteRate, true);
+    view.setUint16(32, numChannels * 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, pcmBytes.byteLength, true);
+    return new Blob([header, pcmBytes], { type: "audio/wav" });
+  }
+
+  async function synthesizeWithSarvamBulbul(text, lang, gender) {
+    const cfg = getConfig();
+    const meta = LANG_META[lang];
+    const speaker = VOICE_CATALOG[lang]?.sarvam?.[gender];
+    if (!cfg.sarvamApiKey || !meta?.sarvam || !speaker || isTtsCoolingDown("sarvam")) {
+      return null;
+    }
+
+    try {
+      const res = await fetch("https://api.sarvam.ai/text-to-speech", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "api-subscription-key": cfg.sarvamApiKey,
+        },
+        body: JSON.stringify({
+          text,
+          language_code: meta.sarvam,
+          model: cfg.sarvamTtsModel || "bulbul:v3",
+          speaker,
+          pace: 1.0,
+          speech_sample_rate: 24000,
+          output_audio_codec: "mp3",
+          enable_preprocessing: true,
+        }),
+      });
+
+      if (!res.ok) {
+        if ([401, 402, 403, 429].includes(res.status)) coolDownTts("sarvam", 300000);
+        return null;
+      }
+
+      const data = await res.json();
+      const b64 = Array.isArray(data?.audios) ? data.audios[0] : "";
+      if (!b64) return null;
+      return {
+        provider: `sarvam-bulbul (${speaker})`,
+        blob: new Blob([base64ToUint8Array(b64)], { type: "audio/mpeg" }),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function synthesizeWithGeminiFlashTts(text, lang, gender) {
+    const cfg = getConfig();
+    const voiceName = VOICE_CATALOG[lang]?.gemini?.[gender];
+    if (!cfg.geminiApiKey || !voiceName || isTtsCoolingDown("gemini")) return null;
+
+    const modelId = cfg.geminiTtsModel || "gemini-3.8-flash-lite-tts";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": cfg.geminiApiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text }] }],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
+            },
+          },
+        }),
+      });
+
+      if (!res.ok) {
+        if ([401, 403, 404, 429].includes(res.status)) coolDownTts("gemini", 180000);
+        return null;
+      }
+
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const audioPart = parts.find((p) => p?.inlineData?.data || p?.inline_data?.data);
+      const inline = audioPart?.inlineData || audioPart?.inline_data;
+      if (!inline?.data) return null;
+
+      const mime = String(inline.mimeType || inline.mime_type || "audio/wav").toLowerCase();
+      const bytes = base64ToUint8Array(inline.data);
+      const blob =
+        mime.includes("l16") || mime.includes("pcm")
+          ? wrapPcm16AsWavBlob(bytes, 24000, 1)
+          : new Blob([bytes], { type: mime.split(";")[0] || "audio/wav" });
+
+      return { provider: `gemini-tts (${voiceName})`, blob };
+    } catch {
+      return null;
+    }
+  }
+
+  function audioBufferToMonoWavBlob(audioBuffer) {
+    const numChannels = audioBuffer.numberOfChannels || 1;
+    const length = audioBuffer.length;
+    const sampleRate = audioBuffer.sampleRate || 24000;
+    const mono = new Float32Array(length);
+
+    for (let ch = 0; ch < numChannels; ch += 1) {
+      const chData = audioBuffer.getChannelData(ch);
+      for (let i = 0; i < length; i += 1) {
+        mono[i] += chData[i] / numChannels;
+      }
+    }
+
+    const pcmBytes = new Uint8Array(length * 2);
+    const view = new DataView(pcmBytes.buffer);
+    for (let i = 0; i < length; i += 1) {
+      const s = Math.max(-1, Math.min(1, mono[i]));
+      view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+
+    return wrapPcm16AsWavBlob(pcmBytes, sampleRate, 1);
+  }
+
+  async function convertBlobToCleanWav(audioBlob) {
+    const audioCtx = ensureAudioContext();
+    if (!audioCtx) return audioBlob;
+    try {
+      const rawBuf = await audioBlob.arrayBuffer();
+      const decoded = await audioCtx.decodeAudioData(rawBuf.slice(0));
+      return audioBufferToMonoWavBlob(decoded);
+    } catch {
+      return audioBlob;
+    }
+  }
+
+  function getSarvamVoiceEndpoint(path) {
+    const cfg = getConfig();
+    const voiceProxy = String(cfg.sarvamVoiceProxyUrl || "").trim().replace(/\/$/, "");
+    if (voiceProxy) return `${voiceProxy}${path}`;
+    const proxyBase = String(cfg.proxyBaseUrl || "").trim().replace(/\/$/, "");
+    if (proxyBase) return `${proxyBase}/sarvam${path}`;
+    return `https://api.sarvam.ai${path}`;
+  }
+
+  async function deleteSarvamVoiceClone(voiceId) {
+    const cleanId = String(voiceId || "").trim();
+    const cfg = getConfig();
+    if (!cleanId || (!cfg.sarvamApiKey && !cfg.sarvamVoiceProxyUrl && !cfg.proxyBaseUrl)) {
+      return false;
+    }
+    const url = getSarvamVoiceEndpoint(`/voices/delete/${encodeURIComponent(cleanId)}`);
+    const headers = {};
+    if (cfg.sarvamApiKey) {
+      headers["api-subscription-key"] = cfg.sarvamApiKey;
+    }
+    try {
+      const res = await fetch(url, { method: "DELETE", headers });
+      return res.ok || res.status === 404;
+    } catch {
+      return false;
+    }
+  }
+
+  async function createSarvamVoiceClone(
+    audioBlob,
+    { name = "tf-user-voice", language = "en-IN", gender = "", previousVoiceId = "" } = {}
+  ) {
+    const cfg = getConfig();
+    if (!cfg.sarvamApiKey && !cfg.sarvamVoiceProxyUrl && !cfg.proxyBaseUrl) {
+      throw new Error("Sarvam API key is not loaded yet. Please refresh and try again.");
+    }
+    if (!audioBlob || audioBlob.size < 2000) {
+      throw new Error("Recording is too short. Please speak clearly for the full 5 seconds.");
+    }
+
+    const wavBlob = await convertBlobToCleanWav(audioBlob);
+    const safeName =
+      String(name || "tf-user-voice")
+        .replace(/[^a-zA-Z0-9 _-]/g, "")
+        .trim()
+        .slice(0, 60) || "tf-user-voice";
+
+    const formData = new FormData();
+    formData.append("file", wavBlob, "voice-sample.wav");
+    formData.append("name", safeName);
+    formData.append("language", language || "en-IN");
+    formData.append("style", "conversational");
+    formData.append("remove_background_noise", "true");
+    if (gender === "male" || gender === "female") {
+      formData.append("gender", gender);
+    }
+
+    const url = getSarvamVoiceEndpoint("/voices/create");
+    const headers = {};
+    if (cfg.sarvamApiKey) {
+      headers["api-subscription-key"] = cfg.sarvamApiKey;
+    }
+
+    let res;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+    } catch {
+      throw new Error(
+        cfg.sarvamVoiceProxyUrl
+          ? "Could not reach the Voice Clone proxy. Check your internet connection and Worker URL."
+          : "Voice Clone proxy URL (sarvamVoiceProxyUrl) is missing in Firestore appConfig/runtimeKeys."
+      );
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const reason =
+        data?.error?.failure_reasons?.[0] ||
+        data?.error?.message ||
+        data?.detail ||
+        `Voice clone creation failed (HTTP ${res.status}).`;
+      throw new Error(reason);
+    }
+
+    const voiceId = data?.data?.voice_id || data?.voice_id || "";
+    if (!voiceId) {
+      throw new Error("Sarvam API did not return a cloned voice ID.");
+    }
+
+    // Free the user's previous Sarvam voice slot if they re-recorded
+    if (previousVoiceId && previousVoiceId !== voiceId) {
+      deleteSarvamVoiceClone(previousVoiceId).catch(() => {});
+    }
+
+    return {
+      voiceId,
+      referenceText: data?.data?.reference_text || "",
+      language: language || "en-IN",
+    };
+  }
+
+  async function synthesizeWithSarvamVoiceClone(text, lang, voiceId) {
+    const cleanVoiceId = String(voiceId || "").trim();
+    const cfg = getConfig();
+    const meta = LANG_META[lang];
+
+    // Sarvam Instant Voice Cloning supports Indic languages + en-IN (Japanese falls back automatically)
+    if (
+      !cleanVoiceId ||
+      !meta?.sarvam ||
+      (!cfg.sarvamApiKey && !cfg.sarvamVoiceProxyUrl && !cfg.proxyBaseUrl) ||
+      isTtsCoolingDown("sarvam")
+    ) {
+      return null;
+    }
+
+    const formData = new FormData();
+    formData.append("voice_id", cleanVoiceId);
+    formData.append("text", text);
+    formData.append("language_code", meta.sarvam);
+    formData.append("output_audio_codec", "mp3");
+    formData.append("speech_sample_rate", "24000");
+
+    const url = getSarvamVoiceEndpoint("/voices/clone");
+    const headers = {};
+    if (cfg.sarvamApiKey) {
+      headers["api-subscription-key"] = cfg.sarvamApiKey;
+    }
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+
+      if (!res.ok) {
+        if ([401, 402, 403, 429].includes(res.status)) coolDownTts("sarvam", 300000);
+        return null;
+      }
+
+      const data = await res.json();
+      const b64 =
+        data?.audio || data?.audio_b64 || (Array.isArray(data?.audios) ? data.audios[0] : "");
+      if (!b64) return null;
+
+      return {
+        provider: `sarvam-voice-clone (${cleanVoiceId.slice(0, 12)})`,
+        blob: new Blob([base64ToUint8Array(b64)], { type: "audio/mpeg" }),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function synthesizeNeuralVoice(text, targetLang, gender, options = {}) {
+    const lang = normalizeLang(targetLang);
+    const g = normalizeGender(gender);
+
+    if (options?.voiceId) {
+      const cloned = await synthesizeWithSarvamVoiceClone(text, lang, options.voiceId);
+      if (cloned) return cloned;
+    }
+
+    // Tamil, Malayalam, Hindi: Sarvam Bulbul -> Gemini Flash TTS
+    if (SARVAM_PRIMARY_LANGS.has(lang)) {
+      const sarvam = await synthesizeWithSarvamBulbul(text, lang, g);
+      if (sarvam) return sarvam;
+      const gemini = await synthesizeWithGeminiFlashTts(text, lang, g);
+      if (gemini) return gemini;
+      return null;
+    }
+
+    // English: Gemini Flash TTS -> Sarvam Bulbul (en-IN)
+    if (lang === "en") {
+      const gemini = await synthesizeWithGeminiFlashTts(text, lang, g);
+      if (gemini) return gemini;
+      const sarvam = await synthesizeWithSarvamBulbul(text, lang, g);
+      if (sarvam) return sarvam;
+      return null;
+    }
+
+    // Japanese: Gemini Flash TTS
+    if (lang === "ja") {
+      const gemini = await synthesizeWithGeminiFlashTts(text, lang, g);
+      if (gemini) return gemini;
+      return null;
+    }
+
+    return null;
+  }
 
   function ensureAudioContext() {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -971,54 +1390,104 @@
     }
   }
 
-  function pickVoiceForLang(targetLang) {
+  function pickVoiceForLang(targetLang, gender = "male") {
     const lang = normalizeLang(targetLang);
+    const g = normalizeGender(gender);
     const voices = loadSpeechVoices();
     const preferredLocales = LANG_META[lang].tts;
+    const genderHints = VOICE_CATALOG[lang]?.webSpeech?.[g] || [];
 
-    const localVoices = voices.filter((v) => v.localService);
-    for (const pool of [localVoices, voices]) {
-      for (const loc of preferredLocales) {
-        const match = pool.find((v) => v.lang?.toLowerCase() === loc);
-        if (match) return match;
-      }
-      const prefixMatch = pool.find((v) => v.lang?.toLowerCase().startsWith(lang));
-      if (prefixMatch) return prefixMatch;
+    const langVoices = voices.filter((v) => {
+      const vl = (v.lang || "").toLowerCase();
+      return preferredLocales.includes(vl) || vl.startsWith(lang);
+    });
+
+    for (const hint of genderHints) {
+      const match = langVoices.find((v) => (v.name || "").toLowerCase().includes(hint));
+      if (match) return match;
     }
 
-    return null;
+    const localVoices = langVoices.filter((v) => v.localService);
+    return localVoices[0] || langVoices[0] || null;
+  }
+
+  function cleanupActiveAudioEl() {
+    if (activeAudioEl) {
+      try {
+        activeAudioEl.onended = null;
+        activeAudioEl.onerror = null;
+        activeAudioEl.pause();
+        activeAudioEl.src = "";
+      } catch {
+        // Ignore cleanup errors
+      }
+      activeAudioEl = null;
+    }
+    if (activeAudioUrl) {
+      try {
+        URL.revokeObjectURL(activeAudioUrl);
+      } catch {
+        // Ignore revoke errors
+      }
+      activeAudioUrl = null;
+    }
   }
 
   function finishCurrentUtterance() {
     clearTimeout(ttsSafetyTimer);
     ttsSafetyTimer = null;
     activeUtterance = null;
+    cleanupActiveAudioEl();
     setTimeout(() => {
       isSpeakingTTS = false;
       if (speechQueue.length === 0) emitSpeakingState(false);
       processSpeechQueue();
-    }, 180);
+    }, 160);
   }
 
-  function processSpeechQueue() {
-    if (isSpeakingTTS || speechQueue.length === 0) return;
+  function speakWithBrowserFallback(text, lang, gender, onDone) {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      speechQueue = [];
+      onDone();
       return;
     }
 
-    const next = speechQueue.shift();
-    const lang = normalizeLang(next.lang);
-    const utterance = new SpeechSynthesisUtterance(next.text);
-    const voice = pickVoiceForLang(lang);
+    const g = normalizeGender(gender);
+    const utterance = new SpeechSynthesisUtterance(text);
+    const voice = pickVoiceForLang(lang, g);
 
     utterance.lang = LANG_META[lang].bcp47;
     if (voice) utterance.voice = voice;
     utterance.rate = 1.0;
-    utterance.pitch = 1;
+    utterance.pitch = g === "male" ? 0.92 : 1.08;
     utterance.volume = 1;
 
     activeUtterance = utterance;
+    utterance.onend = onDone;
+    utterance.onerror = onDone;
+
+    clearTimeout(ttsSafetyTimer);
+    ttsSafetyTimer = setTimeout(onDone, Math.max(5500, text.length * 150));
+
+    try {
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
+      window.speechSynthesis.resume();
+      setTimeout(() => {
+        if (activeUtterance === utterance) window.speechSynthesis.speak(utterance);
+      }, 40);
+    } catch {
+      onDone();
+    }
+  }
+
+  async function processSpeechQueue() {
+    if (isSpeakingTTS || speechQueue.length === 0) return;
+
+    const next = speechQueue.shift();
+    const lang = normalizeLang(next.lang);
+    const gender = normalizeGender(next.gender);
+
     isSpeakingTTS = true;
     emitSpeakingState(true);
 
@@ -1029,31 +1498,49 @@
       finishCurrentUtterance();
     };
 
-    utterance.onend = onDone;
-    utterance.onerror = onDone;
-
-    clearTimeout(ttsSafetyTimer);
-    ttsSafetyTimer = setTimeout(onDone, Math.max(5500, next.text.length * 150));
-
     try {
-      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
-        window.speechSynthesis.cancel();
+      const neural = await synthesizeNeuralVoice(next.text, lang, gender, {
+        voiceId: next.voiceId || "",
+      });
+      if (finished || !isSpeakingTTS) return;
+
+      if (neural?.blob) {
+        console.info(`[TF-TTS] Playing ${neural.provider} (${lang}, ${gender})`);
+        const url = URL.createObjectURL(neural.blob);
+        activeAudioUrl = url;
+        const audio = new Audio(url);
+        activeAudioEl = audio;
+        audio.onended = onDone;
+        audio.onerror = () => {
+          cleanupActiveAudioEl();
+          speakWithBrowserFallback(next.text, lang, gender, onDone);
+        };
+
+        clearTimeout(ttsSafetyTimer);
+        ttsSafetyTimer = setTimeout(onDone, Math.max(8000, next.text.length * 180));
+
+        await audio.play();
+        return;
       }
-      window.speechSynthesis.resume();
-      setTimeout(() => {
-        if (!finished) window.speechSynthesis.speak(utterance);
-      }, 40);
-    } catch {
-      onDone();
+    } catch (err) {
+      console.warn("[TF-TTS] Falling back to browser speech:", err?.message || err);
+    }
+
+    if (!finished && isSpeakingTTS) {
+      speakWithBrowserFallback(next.text, lang, gender, onDone);
     }
   }
 
-  function speakTranslatedText(text, targetLang = "en") {
+  function speakTranslatedText(text, targetLang = "en", gender = "male", options = {}) {
     const clean = String(text || "").trim();
     if (!clean) return;
-    // Allow up to 6 queued utterances so multiple room members don't cut each other off
     if (speechQueue.length >= 6) speechQueue = speechQueue.slice(-2);
-    speechQueue.push({ text: clean, lang: normalizeLang(targetLang) });
+    speechQueue.push({
+      text: clean,
+      lang: normalizeLang(targetLang),
+      gender: normalizeGender(gender),
+      voiceId: String(options?.voiceId || "").trim(),
+    });
     processSpeechQueue();
   }
 
@@ -1061,6 +1548,7 @@
     clearTimeout(ttsSafetyTimer);
     ttsSafetyTimer = null;
     activeUtterance = null;
+    cleanupActiveAudioEl();
     speechQueue = [];
     isSpeakingTTS = false;
     emitSpeakingState(false);
@@ -1308,6 +1796,9 @@
   };
 
   window.TFAITranslator = {
+    VOICE_CATALOG,
+    createSarvamVoiceClone,
+    deleteSarvamVoiceClone,
     hasValidCredentials,
     getSttProviderChain,
     getProviderStatus,
