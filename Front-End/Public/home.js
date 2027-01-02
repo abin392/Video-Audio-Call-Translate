@@ -1388,9 +1388,12 @@ function initHomePage() {
   const vcRecordBtn = document.getElementById("vcRecordBtn");
   const vcSaveBtn = document.getElementById("vcSaveBtn");
   const vcSkipBtn = document.getElementById("vcSkipBtn");
+  const vcModalCard = voiceCloneModal?.querySelector(".vc-modal-card") || null;
   const vcDangerZone = document.getElementById("vcDangerZone");
   const vcActiveCloneName = document.getElementById("vcActiveCloneName");
+  const vcReRecordToggleBtn = document.getElementById("vcReRecordToggleBtn");
   const vcOpenDeleteBtn = document.getElementById("vcOpenDeleteBtn");
+  let vcReRecordExpanded = false;
   const deleteVoiceCloneModal = document.getElementById("deleteVoiceCloneModal");
   const closeDeleteVoiceCloneBtn = document.getElementById("closeDeleteVoiceCloneBtn");
   const vcDeleteTargetName = document.getElementById("vcDeleteTargetName");
@@ -1476,14 +1479,29 @@ function initHomePage() {
     }
     const hasActiveClone = Boolean(activeUserProfile.sarvamVoiceId);
     const isEligible = Boolean(activeUserProfile.voiceCloneEligible);
+    const showRecorderPanel = isEligible && (!hasActiveClone || vcReRecordExpanded);
+
     if (vcLockedBanner) {
       vcLockedBanner.classList.toggle("is-hidden", isEligible);
     }
     if (vcSetupControls) {
       vcSetupControls.classList.toggle("is-hidden", !isEligible);
+      vcSetupControls.classList.toggle("is-slide-open", showRecorderPanel);
+    }
+    if (vcModalCard) {
+      vcModalCard.classList.toggle(
+        "is-saved-only",
+        hasActiveClone && !vcReRecordExpanded
+      );
     }
     if (vcDangerZone) {
       vcDangerZone.classList.toggle("is-hidden", !hasActiveClone);
+    }
+    if (vcReRecordToggleBtn) {
+      vcReRecordToggleBtn.classList.toggle("is-hidden", !isEligible);
+      vcReRecordToggleBtn.classList.toggle("is-active", vcReRecordExpanded);
+      vcReRecordToggleBtn.setAttribute("aria-expanded", String(vcReRecordExpanded));
+      vcReRecordToggleBtn.textContent = vcReRecordExpanded ? "Close" : "Re-record";
     }
     if (vcSkipBtn) {
       vcSkipBtn.classList.toggle("is-hidden", hasActiveClone || !isEligible);
@@ -1496,8 +1514,17 @@ function initHomePage() {
     setVcError("");
   }
 
+  if (vcReRecordToggleBtn) {
+    vcReRecordToggleBtn.addEventListener("click", () => {
+      if (!activeUserProfile.voiceCloneEligible) return;
+      vcReRecordExpanded = !vcReRecordExpanded;
+      resetVcRecorderUI();
+    });
+  }
+
   function openVoiceCloneModal() {
     if (!voiceCloneModal) return;
+    vcReRecordExpanded = false;
     if (vcLangSelect && activeUserProfile.voiceCloneLang) {
       vcLangSelect.value = activeUserProfile.voiceCloneLang;
     }
@@ -1663,11 +1690,16 @@ function initHomePage() {
         return;
       }
 
+      const previousVoiceId = String(activeUserProfile.sarvamVoiceId || "").trim();
       setVcError("");
       vcSaveBtn.disabled = true;
-      vcSaveBtn.textContent = "Creating clone...";
+      vcSaveBtn.textContent = previousVoiceId ? "Replacing voice..." : "Creating clone...";
       if (vcRecordBtn) vcRecordBtn.disabled = true;
-      if (vcStateText) vcStateText.textContent = "Uploading 5s sample to Sarvam AI...";
+      if (vcStateText) {
+        vcStateText.textContent = previousVoiceId
+          ? "Saving new voice & auto-deleting previous clone on Sarvam AI..."
+          : "Uploading voice sample to Sarvam AI...";
+      }
 
       try {
         await window.ensureTFRuntimeConfig?.();
@@ -1678,7 +1710,7 @@ function initHomePage() {
             name: `${activeUserProfile.username || "TF User"} ${currentUser.uid.slice(0, 6)}`,
             language: selectedLang,
             gender: activeUserProfile.gender || "",
-            previousVoiceId: activeUserProfile.sarvamVoiceId || "",
+            previousVoiceId,
           }
         );
 
@@ -1700,11 +1732,16 @@ function initHomePage() {
           sarvamVoiceId: cloneResult.voiceId,
           voiceCloneLang: selectedLang,
         };
+        vcReRecordExpanded = false;
         localStorage.setItem("tfUserProfile", JSON.stringify(updatedProfile));
         localStorage.setItem("tfLastUserProfile", JSON.stringify(updatedProfile));
         applyUserProfileUI(updatedProfile);
         closeVoiceCloneModal(true);
-        showToast("Your AI Voice Clone is ready for calls!");
+        showToast(
+          previousVoiceId
+            ? "Previous voice deleted & new AI Voice Clone saved!"
+            : "Your AI Voice Clone is ready for calls!"
+        );
       } catch (err) {
         console.error("Sarvam Voice Clone error:", err);
         setVcError(err?.message || "Unable to create voice clone. Please try again in a quiet room.");
@@ -1843,6 +1880,7 @@ function initHomePage() {
         };
         localStorage.setItem("tfUserProfile", JSON.stringify(updatedProfile));
         localStorage.setItem("tfLastUserProfile", JSON.stringify(updatedProfile));
+        vcReRecordExpanded = false;
         applyUserProfileUI(updatedProfile);
         resetVcRecorderUI();
         closeDeleteVoiceCloneModal();

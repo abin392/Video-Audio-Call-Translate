@@ -703,7 +703,29 @@
         </p>
       </div>
 
-      <div id="vcSetupControls">
+      <div id="vcDangerZone" class="vc-danger-zone is-hidden">
+        <div class="vc-danger-info">
+          <span class="vc-danger-title">Saved voice clone</span>
+          <span id="vcActiveCloneName" class="vc-danger-sub">Active profile voice</span>
+        </div>
+        <div class="vc-danger-actions">
+          <button
+            type="button"
+            id="vcReRecordToggleBtn"
+            class="vc-btn-rerecord-trigger"
+            aria-expanded="false"
+            aria-controls="vcSetupControls"
+          >
+            Re-record
+          </button>
+          <button type="button" id="vcOpenDeleteBtn" class="vc-btn-delete-trigger">
+            Delete Voice
+          </button>
+        </div>
+      </div>
+
+      <div id="vcSetupControls" class="vc-slide-panel is-slide-open">
+      <div class="vc-slide-inner">
       <div class="vc-lang-row">
         <label for="vcLangSelect" class="vc-label">Recording language</label>
         <select id="vcLangSelect" class="vc-select">
@@ -749,15 +771,6 @@
       </div>
 
       </div>
-
-      <div id="vcDangerZone" class="vc-danger-zone is-hidden">
-        <div class="vc-danger-info">
-          <span class="vc-danger-title">Saved voice clone</span>
-          <span id="vcActiveCloneName" class="vc-danger-sub">Active profile voice</span>
-        </div>
-        <button type="button" id="vcOpenDeleteBtn" class="vc-btn-delete-trigger">
-          Delete Voice
-        </button>
       </div>
 
       <button type="button" id="vcSkipBtn" class="vc-skip-link">

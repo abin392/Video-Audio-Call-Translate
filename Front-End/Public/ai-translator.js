@@ -1241,9 +1241,9 @@
       throw new Error("Sarvam API did not return a cloned voice ID.");
     }
 
-    // Free the user's previous Sarvam voice slot if they re-recorded
+    // Auto-delete the user's previous Sarvam voice slot when re-recording
     if (previousVoiceId && previousVoiceId !== voiceId) {
-      deleteSarvamVoiceClone(previousVoiceId).catch(() => {});
+      await deleteSarvamVoiceClone(previousVoiceId).catch(() => false);
     }
 
     return {

@@ -2251,3 +2251,79 @@
     font-size: 0.72rem;
   }
 }
+/* ==========================================================================
+   Mobile & Tablet Horizontal Scrollable Top Nav (Scoped, Non-Breaking)
+   ========================================================================== */
+@media (max-width: 900px) {
+  .room-topbar {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 10px;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-behavior: smooth;
+    scroll-padding-inline: 12px;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    touch-action: pan-x;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .room-topbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .room-topbar-left,
+  .room-topbar-right {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+    width: auto;
+    max-width: none;
+    overflow: visible;
+  }
+
+  .room-topbar-right {
+    margin-left: auto;
+    padding-right: 4px;
+  }
+
+  .room-topbar-left > *,
+  .room-topbar-right > * {
+    flex-shrink: 0;
+  }
+
+  .room-title {
+    max-width: 150px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .room-pill,
+  .room-lang-switch,
+  .room-clone-toggle {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 560px) {
+  .room-topbar {
+    gap: 8px;
+    padding-inline: 10px;
+  }
+
+  .room-title {
+    max-width: 120px;
+  }
+}

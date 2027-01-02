@@ -21,6 +21,7 @@ const API_PROVIDER_DEFS = [
     key: "sarvam",
     name: "Sarvam AI",
     models: "Saaras v4 STT · Bulbul v3 TTS · Instant Voice Clone",
+    gpuLabel: "GPU Inference · 12h",
     defaultNote: "₹100 Free Credit Pool · 50 Voice Slots",
     firestoreField: "sarvamApiKey",
     placeholder: "sk_...",
@@ -31,6 +32,7 @@ const API_PROVIDER_DEFS = [
     key: "gemini",
     name: "Google Gemini Flash",
     models: "gemini-3.5-flash-lite · gemini-3.8-flash",
+    gpuLabel: "Cloud TPU / GPU · 12h",
     defaultNote: "Primary EN/JA STT + Indic Fallback",
     firestoreField: "geminiApiKey",
     placeholder: "AQ... or AIza...",
@@ -41,6 +43,7 @@ const API_PROVIDER_DEFS = [
     key: "groq",
     name: "Groq Whisper & LLM",
     models: "whisper-large-v3-turbo · Multi-language Translation",
+    gpuLabel: "LPU / GPU Compute · 12h",
     defaultNote: "Final STT Failover + Fast Translation",
     firestoreField: "groqApiKey",
     supportsMultiple: true,
@@ -57,6 +60,7 @@ const API_PROVIDER_DEFS = [
     key: "huggingface",
     name: "Hugging Face OPUS-MT",
     models: "Helsinki-NLP/opus-mt-en-dra · Whisper Backup",
+    gpuLabel: "Inference GPU · 12h",
     defaultNote: "EN → TA Neural Translation",
     firestoreField: "hfApiToken",
     placeholder: "hf_...",
@@ -395,6 +399,136 @@ function renderUserMetricsAndChart() {
 // ============================================================================
 // 2. Real-Time API Key Status Cards (Active / Limit Completed + Key Rotation)
 // ============================================================================
+function formatUtcHourKey(dateObj) {
+  const yyyy = dateObj.getUTCFullYear();
+  const mm = String(dateObj.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dateObj.getUTCDate()).padStart(2, "0");
+  const hh = String(dateObj.getUTCHours()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}-${hh}`;
+}
+
+function buildProviderHourlySeries(stats, hours = 12) {
+  const now = new Date();
+  const hourlyMap = stats?.hourly && typeof stats.hourly === "object" ? stats.hourly : {};
+  const series = [];
+
+  for (let i = hours - 1; i >= 0; i -= 1) {
+    const slot = new Date(now.getTime() - i * 3600000);
+    const key = formatUtcHourKey(slot);
+    const count = Math.max(0, Number(hourlyMap[key] || 0));
+    const localLabel = slot.toLocaleTimeString([], { hour: "numeric", hour12: true });
+    series.push({ key, count, localLabel });
+  }
+
+  // Fallback for legacy activity recorded before hourly buckets were enabled
+  const hasHourlyPoints = series.some((pt) => pt.count > 0);
+  const lastUsedMs = parseTimestampMs(stats?.lastUsedAt);
+  const legacyCount = Math.max(0, Number(stats?.requests || 0));
+  if (!hasHourlyPoints && legacyCount > 0 && lastUsedMs) {
+    const diffHours = Math.floor((Date.now() - lastUsedMs) / 3600000);
+    if (diffHours >= 0 && diffHours < hours) {
+      const idx = hours - 1 - diffHours;
+      if (series[idx]) series[idx].count = legacyCount;
+    }
+  }
+
+  return series;
+}
+
+function renderProviderGpuGraph(def, stats, { hasKey, limitReached }) {
+  const series = buildProviderHourlySeries(stats, 12);
+  const total12h = series.reduce((sum, pt) => sum + pt.count, 0);
+  const peak = Math.max(1, ...series.map((pt) => pt.count));
+  const lastLatencyMs = Number(stats?.lastLatencyMs || 0);
+
+  const width = 280;
+  const height = 54;
+  const padX = 5;
+  const padTop = 8;
+  const padBottom = 6;
+  const usableW = width - padX * 2;
+  const usableH = height - padTop - padBottom;
+  const baselineY = padTop + usableH;
+
+  const points = series.map((pt, idx) => {
+    const x = padX + (idx / Math.max(1, series.length - 1)) * usableW;
+    const y = total12h > 0 ? baselineY - (pt.count / peak) * usableH : baselineY;
+    return { ...pt, x, y };
+  });
+
+  let linePath = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+  for (let i = 1; i < points.length; i += 1) {
+    const p0 = points[i - 1];
+    const p1 = points[i];
+    const midX = ((p0.x + p1.x) / 2).toFixed(1);
+    linePath += ` C ${midX} ${p0.y.toFixed(1)}, ${midX} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+  }
+
+  const lastPt = points[points.length - 1];
+  const areaPath = `${linePath} L ${lastPt.x.toFixed(1)} ${baselineY.toFixed(1)} L ${points[0].x.toFixed(1)} ${baselineY.toFixed(1)} Z`;
+
+  const toneClass = !hasKey ? "is-idle" : limitReached ? "is-limit" : "is-active";
+  const gradId = `gpuGrad-${def.key}`;
+  const midLabel = series[Math.floor(series.length / 2)]?.localLabel || "6h ago";
+  const telemetrySummary =
+    total12h > 0
+      ? `${total12h.toLocaleString()} req${lastLatencyMs > 0 ? ` · ${lastLatencyMs} ms` : ""}`
+      : lastLatencyMs > 0
+        ? `Idle · ${lastLatencyMs} ms`
+        : "Idle";
+
+  const hoverDots = points
+    .map(
+      (pt) => `
+        <g class="api-gpu-point">
+          <circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="6" fill="transparent">
+            <title>${escapeHtml(pt.localLabel)}: ${pt.count} request${pt.count === 1 ? "" : "s"}</title>
+          </circle>
+          ${
+            pt.count > 0
+              ? `<circle class="api-gpu-dot" cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="2.2" />`
+              : ""
+          }
+        </g>`
+    )
+    .join("");
+
+  return `
+    <div class="api-gpu-panel ${toneClass}" aria-label="${escapeHtml(def.name)} GPU graphic usage">
+      <div class="api-gpu-head">
+        <span class="api-gpu-title">
+          <span class="api-gpu-dot-indicator" aria-hidden="true"></span>
+          <span>${escapeHtml(def.gpuLabel || "GPU Usage · 12h")}</span>
+        </span>
+        <span class="api-gpu-telemetry">${escapeHtml(telemetrySummary)}</span>
+      </div>
+
+      <div class="api-gpu-chart-wrap">
+        <svg class="api-gpu-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(def.name)} 12-hour compute activity">
+          <defs>
+            <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="currentColor" stop-opacity="0.28" />
+              <stop offset="100%" stop-color="currentColor" stop-opacity="0.01" />
+            </linearGradient>
+          </defs>
+          <line class="api-gpu-grid" x1="${padX}" y1="${(padTop + usableH * 0.35).toFixed(1)}" x2="${width - padX}" y2="${(padTop + usableH * 0.35).toFixed(1)}" />
+          <line class="api-gpu-grid" x1="${padX}" y1="${baselineY.toFixed(1)}" x2="${width - padX}" y2="${baselineY.toFixed(1)}" />
+          ${total12h > 0 ? `<path class="api-gpu-area" d="${areaPath}" fill="url(#${gradId})" />` : ""}
+          <path class="api-gpu-line" d="${linePath}" />
+          ${hoverDots}
+          <circle class="api-gpu-live-node" cx="${lastPt.x.toFixed(1)}" cy="${lastPt.y.toFixed(1)}" r="3" />
+        </svg>
+      </div>
+
+      <div class="api-gpu-axis">
+        <span>12h ago</span>
+        <span>${escapeHtml(midLabel)}</span>
+        <span>Now</span>
+      </div>
+    </div>
+  `;
+}
+
 function renderApiUsageCards() {
   if (!apiCardsGrid) return;
 
@@ -466,6 +600,8 @@ function renderApiUsageCards() {
             Change API Key
           </button>
         </div>
+
+        ${renderProviderGpuGraph(def, stats, { hasKey, limitReached })}
       </article>
     `;
   }).join("");

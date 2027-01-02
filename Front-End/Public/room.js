@@ -459,6 +459,11 @@ function RoomApp() {
   const [runtimeConfigVersion, setRuntimeConfigVersion] = useState(0);
   const captionTimerRef = useRef(null);
   const recentSpeechIdsRef = useRef(new Set());
+  const [translatedSpeakerId, setTranslatedSpeakerId] = useState(null);
+  const [translatedLastSpokeAt, setTranslatedLastSpokeAt] = useState({});
+  const isTtsSpeakingRef = useRef(false);
+  const translatedSpeakerQueueRef = useRef([]);
+  const translatedSpeakerTimerRef = useRef(null);
   const [callElapsedSec, setCallElapsedSec] = useState(0);
   const [cloneVoiceEnabled, setCloneVoiceEnabled] = useState(false);
   const [cloneVoiceNotice, setCloneVoiceNotice] = useState("");
@@ -761,15 +766,53 @@ function RoomApp() {
     };
   }, [isOpen]);
 
-  // Track active TTS playback to softly duck original remote audio
+  // Track active TTS playback to duck raw remote audio & drive translated speaker tile glow
   useEffect(() => {
-    const onTtsState = (ev) => setIsTtsSpeaking(Boolean(ev.detail?.speaking));
+    const onTtsState = (ev) => {
+      const speaking = Boolean(ev.detail?.speaking);
+      isTtsSpeakingRef.current = speaking;
+      setIsTtsSpeaking(speaking);
+
+      if (speaking) {
+        clearTimeout(translatedSpeakerTimerRef.current);
+        const explicitSpeaker = String(ev.detail?.speakerUid || "").trim();
+        if (explicitSpeaker) {
+          setTranslatedSpeakerId(explicitSpeaker);
+        } else {
+          setTranslatedSpeakerId((prev) => {
+            if (prev) return prev;
+            const next = translatedSpeakerQueueRef.current.shift();
+            return next?.uid || null;
+          });
+        }
+        translatedSpeakerTimerRef.current = setTimeout(() => {
+          isTtsSpeakingRef.current = false;
+          translatedSpeakerQueueRef.current = [];
+          setTranslatedSpeakerId(null);
+        }, 20000);
+      } else {
+        clearTimeout(translatedSpeakerTimerRef.current);
+        const next = translatedSpeakerQueueRef.current.shift();
+        if (next?.uid) {
+          setTranslatedSpeakerId(next.uid);
+          setTranslatedLastSpokeAt((prev) => ({ ...prev, [next.uid]: Date.now() }));
+          translatedSpeakerTimerRef.current = setTimeout(() => {
+            if (!isTtsSpeakingRef.current) setTranslatedSpeakerId(null);
+          }, next.estMs || 5000);
+        } else {
+          translatedSpeakerTimerRef.current = setTimeout(() => {
+            if (!isTtsSpeakingRef.current) setTranslatedSpeakerId(null);
+          }, 350);
+        }
+      }
+    };
     const onConfigReady = () => setRuntimeConfigVersion((v) => v + 1);
     window.addEventListener("tf-tts-speaking", onTtsState);
     window.addEventListener("tf-runtime-config-ready", onConfigReady);
     return () => {
       window.removeEventListener("tf-tts-speaking", onTtsState);
       window.removeEventListener("tf-runtime-config-ready", onConfigReady);
+      clearTimeout(translatedSpeakerTimerRef.current);
     };
   }, []);
 
@@ -779,6 +822,9 @@ function RoomApp() {
     if (!isOpen) {
       window.TFAITranslator?.cancelSpeech();
       setLiveCaption(null);
+      setTranslatedSpeakerId(null);
+      translatedSpeakerQueueRef.current = [];
+      clearTimeout(translatedSpeakerTimerRef.current);
       recentSpeechIdsRef.current.clear();
       return;
     }
@@ -786,6 +832,9 @@ function RoomApp() {
     if (!langSelectEnabled) {
       window.TFAITranslator?.cancelSpeech();
       setLiveCaption(null);
+      setTranslatedSpeakerId(null);
+      translatedSpeakerQueueRef.current = [];
+      clearTimeout(translatedSpeakerTimerRef.current);
       return;
     }
     if (window.TFAITranslator && !window.TFAITranslator.hasValidCredentials()) {
@@ -1012,6 +1061,28 @@ function RoomApp() {
         voiceId: speakerCloneVoiceId,
       });
 
+      const translatedSpeakerUid =
+        matchedPeer?.uid || payload.senderUid || payload.fromUid || "";
+      if (translatedSpeakerUid) {
+        const estMs = Math.max(2500, Math.min(12000, spokenText.length * 85 + 1500));
+        setTranslatedLastSpokeAt((prev) => ({
+          ...prev,
+          [translatedSpeakerUid]: Date.now(),
+        }));
+        if (isTtsSpeakingRef.current) {
+          translatedSpeakerQueueRef.current.push({
+            uid: translatedSpeakerUid,
+            estMs,
+          });
+        } else {
+          clearTimeout(translatedSpeakerTimerRef.current);
+          setTranslatedSpeakerId(translatedSpeakerUid);
+          translatedSpeakerTimerRef.current = setTimeout(() => {
+            if (!isTtsSpeakingRef.current) setTranslatedSpeakerId(null);
+          }, estMs);
+        }
+      }
+
       setLiveCaption({
         senderName: payload.senderName || "Member",
         text: spokenText,
@@ -1111,18 +1182,50 @@ function RoomApp() {
     };
   });
 
+  const isTranslatingPeer = (person) =>
+    Boolean(
+      !person.isLocal &&
+        langSelectEnabled &&
+        person.translationEnabled &&
+        person.preferredLang !== lang
+    );
+
+  const isPersonTranslatedSpeaking = (person) =>
+    Boolean(
+      langSelectEnabled &&
+        translatedSpeakerId &&
+        person.id === translatedSpeakerId
+    );
+
+  const isPersonLiveSpeaking = (person) => {
+    const translatedActive = isPersonTranslatedSpeaking(person);
+    if (isTranslatingPeer(person)) {
+      return translatedActive;
+    }
+    return (
+      (person.micState !== "muted" && speakingIds.includes(person.id)) ||
+      translatedActive
+    );
+  };
+
   // Always keep Host at #1 top position and place speaking / most-recent speaker right next to Host
   const participants = [localParticipant, ...remoteParticipants]
     .map((person, index) => ({ ...person, _orderIndex: index }))
     .sort((a, b) => {
       if (a.isHost !== b.isHost) return a.isHost ? -1 : 1;
 
-      const aSpeaking = a.micState !== "muted" && speakingIds.includes(a.id);
-      const bSpeaking = b.micState !== "muted" && speakingIds.includes(b.id);
+      const aSpeaking = isPersonLiveSpeaking(a);
+      const bSpeaking = isPersonLiveSpeaking(b);
       if (aSpeaking !== bSpeaking) return aSpeaking ? -1 : 1;
 
-      const aLast = lastSpokeAt[a.id] || 0;
-      const bLast = lastSpokeAt[b.id] || 0;
+      const aLast = Math.max(
+        lastSpokeAt[a.id] || 0,
+        translatedLastSpokeAt[a.id] || 0
+      );
+      const bLast = Math.max(
+        lastSpokeAt[b.id] || 0,
+        translatedLastSpokeAt[b.id] || 0
+      );
       if (aLast !== bLast) return bLast - aLast;
 
       return a._orderIndex - b._orderIndex;
@@ -1473,19 +1576,16 @@ function RoomApp() {
         <section className="room-stage-col" aria-label="Video participants">
           <div className={`room-video-grid ${gridLayoutClass}`}>
             {visibleParticipants.map((person) => {
-              const isLiveSpeaking =
-                person.micState !== "muted" && speakingIds.includes(person.id);
+              const isTranslatedSpeaking = isPersonTranslatedSpeaking(person);
+              const isLiveSpeaking = isPersonLiveSpeaking(person);
               const showMicBadge =
                 person.micState === "muted" || isLiveSpeaking;
+              const showMutedMic =
+                person.micState === "muted" && !isTranslatedSpeaking;
               const hasVisibleVideo = Boolean(
                 person.screenSharing || person.camEnabled
               );
-              const muteRawForTranslation = Boolean(
-                !person.isLocal &&
-                  langSelectEnabled &&
-                  person.translationEnabled &&
-                  person.preferredLang !== lang
-              );
+              const muteRawForTranslation = isTranslatingPeer(person);
               return (
                 <article
                   key={person.id}
@@ -1600,12 +1700,12 @@ function RoomApp() {
                       {showMicBadge && (
                         <span
                           className={`room-mic-badge ${
-                            person.micState === "muted"
+                            showMutedMic
                               ? "is-muted"
                               : "is-active is-speaking-mic"
                           }`}
                         >
-                          <MicIcon muted={person.micState === "muted"} />
+                          <MicIcon muted={showMutedMic} />
                         </span>
                       )}
                     </div>
